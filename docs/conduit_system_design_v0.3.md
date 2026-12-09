@@ -290,3 +290,27 @@ After validating the complete Job, create the existing workspace-local `.conduit
 - [ ] After design review, run a BOJ batch02 E2E with the explicitly identified Drive input covering the six missing meetings. Verify the data is present at the supplied path; separately verify the intended join succeeds. Data presence alone does not prove join success.
 
 Keep this extension to strict parsing, bounded sequential downloads, a small path appendix, callback, and cleanup. Do not add prose-based discovery, folder scans, arbitrary link fetching, exports, caching, manifests, persistent artifacts, orchestration, or speculative recovery machinery.
+
+## 15. Current routes and 2026-12-10 JST verification
+
+The current implementation has three routes. This section records current behavior; earlier proposal and historical sections remain as written.
+
+| Route | Request path | Result path | Verification status |
+| --- | --- | --- | --- |
+| 1: dot to ChatGPT | Dot's validated `message` JSON in `#dot-jobs` reaches the registered `receiver` | Existing browser callback for that receiver, with dot and Slack thread attribution | Implemented; not retested on 2026-12-10 |
+| 2: ChatGPT to Codex | Job or Upload in `#codex-jobs` | Registered sender's browser callback | Browser result `ROUTE2_BROWSER_OK_V2` observed on 2026-12-10 |
+| 3: dot to Codex | Dot Job or Upload in `#dot-jobs` or authorized `#codex-jobs` | One result in the original Slack channel and top-level job thread | Job, chaining, validation, fixture, and upload observations below |
+
+Registered senders may specify `callback_type = "browser"` or `"slack"`. Omission defaults to `browser` and requires the existing `callback_url`; `[senders.dot]` uses `callback_type = "slack"` without a URL. The Job, Upload, ping, and dot `message` wire shapes have not changed. Slack event metadata supplies the result channel and parent thread; JSON cannot choose a callback destination.
+
+Route 3 requires the event's actual Slack user to be configured dot user `U0C6B7D0M51` and the JSON `sender` to be `dot`. This authorizes Job and Upload requests in configured `#dot-jobs` (`C0C8ABT93J7`) and `#codex-jobs` (`C0C4J6WMLJH`). A `bot_id` or JSON sender by itself does not authorize execution. Ordinary conversation in `#dot-jobs` is ignored; JSON and `CONDUIT-JOB`/`CONDUIT-UPLOAD` protocol attempts still receive strict validation. `channel_join` events are ignored. For authorized route 3 requests, Codex or Drive success/failure, and recoverable `INVALID_JOB` errors, are posted once in the original top-level job thread, without a separate acknowledgment. Route 2 retains browser callbacks. No new delivery state or retry was added.
+
+### E2E record, 2026-12-10 JST
+
+- Route 2 browser callback returned `ROUTE2_BROWSER_OK_V2`.
+- Route 3 Job at Slack timestamp `1796834711.664559` returned `ROUTE3_SLACK_OK_V2` at `1796834717.655569` in its original thread.
+- Invalid Base64 Job at `1796835108.908059` exercised strict validation.
+- Chained Jobs at `1796835139.893539` and `1796835149.742599` returned `CHAIN_STEP_ONE` and `CHAIN_STEP_TWO`, respectively, per dot's report.
+- Fixture Job was submitted at `1796835553.524369`.
+- Upload Job at `1796835581.218339` returned `uploaded 1/1` at `1796835585.240729`, with a folder URL only. The individual uploaded file ID and its content were not independently checked.
+- The prior implementation report recorded 49 passing unit tests. Route 1 and dot Drive input E2E were not retested or verified on this date. Autonomous background wakeup was not verified.

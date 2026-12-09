@@ -274,6 +274,134 @@ class ConduitTests(unittest.TestCase):
             self.assertEqual(conduit.handle_text(conduit.PING), conduit.PONG)
         self.assertIn("PING PONG", logs.output[0])
 
+    def test_slack_job_and_upload_results_use_thread_once(self):
+        conduit.SENDERS["dot"] = {"callback_type": "slack"}
+        self.addCleanup(conduit.SENDERS.pop, "dot")
+        reply = MagicMock()
+        with patch("conduit.run_job", return_value=(0, "Codex done", "")), patch.dict(
+            conduit.WORKSPACES, {"test": {"path": str(Path.cwd())}}
+        ):
+            self.assertIsNone(conduit.handle_text(self.make_job(sender="dot"), reply, "dot"))
+        reply.assert_called_once_with("Codex done")
+        self.notify.assert_not_called()
+        reply.reset_mock()
+        with patch.dict(conduit.WORKSPACES, {"test": {"path": str(Path.cwd())}}), patch("conduit.validate_upload_paths", return_value=[]), patch(
+            "conduit.load_drive_config", return_value={}
+        ), patch("conduit.upload_files", return_value="folder"):
+            self.assertIsNone(conduit.handle_text(self.make_upload(sender="dot"), reply, "dot"))
+        reply.assert_called_once()
+        self.assertIn("uploaded 0/0", reply.call_args.args[0])
+
+    def test_slack_invalid_recoverable_and_sender_authorization(self):
+        conduit.SENDERS["dot"] = {"callback_type": "slack"}
+        self.addCleanup(conduit.SENDERS.pop, "dot")
+        reply = MagicMock()
+        self.assertIsNone(conduit.handle_text('{"sender":"dot","job_id":"bad"}', reply, "dot"))
+        reply.assert_called_once_with("INVALID_JOB: invalid fields")
+        reply.reset_mock()
+        self.assertEqual(conduit.handle_text(self.make_job(sender="test"), reply, "dot"),
+                         "INVALID_JOB: unauthorized sender")
+        reply.assert_not_called()
+        self.notify.assert_not_called()
+
+    def test_actual_dot_bot_event_in_codex_channel_and_spoof_rejection(self):
+        conduit.SENDERS["dot"] = {"callback_type": "slack"}
+        self.addCleanup(conduit.SENDERS.pop, "dot")
+        say = MagicMock()
+        event = {"type": "message", "subtype": "bot_message", "bot_id": "B-DOT",
+                 "user": conduit.DOT["user_id"], "channel": "C-CODEX", "ts": "123.456",
+                 "text": self.make_job(sender="dot")}
+        with patch.dict(conduit.WORKSPACES, {"test": {"path": str(Path.cwd())}}), patch(
+            "conduit.run_job", return_value=(0, "done", "")
+        ) as run:
+            conduit.receive_message(event, say, "C-CODEX")
+            say.assert_called_once_with(text="done", thread_ts="123.456")
+            run.assert_called_once()
+            say.reset_mock()
+            for changed in (dict(user="U-OTHER"), dict(user=None), dict(channel="C-OTHER")):
+                conduit.receive_message(dict(event, **changed), say, "C-CODEX")
+            run.assert_called_once()
+            self.assertEqual(say.call_count, 2)
+            self.assertTrue(all(call.kwargs["text"] == "INVALID_JOB: unauthorized sender"
+                                for call in say.call_args_list))
+        self.notify.assert_not_called()
+
+    def test_existing_browser_route_from_codex_channel(self):
+        say = MagicMock()
+        event = {"type": "message", "user": "U-OTHER", "channel": "C-CODEX",
+                 "ts": "123.456", "text": self.make_job()}
+        with patch.dict(conduit.WORKSPACES, {"test": {"path": str(Path.cwd())}}), patch(
+            "conduit.run_job", return_value=(0, "browser done", "")
+        ):
+            conduit.receive_message(event, say, "C-CODEX")
+        say.assert_called_once_with(text="browser done", thread_ts="123.456")
+        self.notify.assert_called_once()
+
+    def test_dot_conversation_and_protocol_filter(self):
+        conduit.SENDERS["dot"] = {"callback_type": "slack"}
+        self.addCleanup(conduit.SENDERS.pop, "dot")
+        say = MagicMock()
+        event = {"type": "message", "subtype": "bot_message", "bot_id": "B-DOT",
+                 "user": conduit.DOT["user_id"], "channel": conduit.DOT["channel_id"],
+                 "ts": "123.456", "text": "Acknowledged. I will report back."}
+        with self.assertNoLogs(conduit.logger, level="INFO"):
+            conduit.receive_message(event, say, "C-CODEX")
+            conduit.receive_message(dict(event, text="Report complete."), say, "C-CODEX")
+        say.assert_not_called()
+        with self.assertLogs(conduit.logger, level="ERROR"):
+            conduit.receive_message(dict(event, text='{ "sender": "dot",'), say, "C-CODEX")
+        say.assert_called_once_with(text="INVALID_JOB: invalid JSON", thread_ts="123.456")
+        say.reset_mock()
+        with patch("conduit.run_job") as run:
+            conduit.receive_message(dict(event, user="U-OTHER", text=self.make_job(sender="dot")),
+                                    say, "C-CODEX")
+            run.assert_not_called()
+        say.assert_not_called()
+
+    def test_channel_join_is_registered_and_ignored(self):
+        handlers = {}
+        app = MagicMock()
+        app.event.side_effect = lambda name: lambda fn: handlers.setdefault(name, fn)
+        with patch("conduit.App", return_value=app), patch("conduit.SocketModeHandler"), patch.dict(
+            os.environ, {key: "test" for key in conduit.ENV_KEYS}
+        ), patch("conduit.load_dotenv"), patch("conduit.setup_logging"):
+            conduit.main()
+        self.assertIn("channel_join", handlers)
+        with self.assertNoLogs(conduit.logger, level="INFO"):
+            handlers["channel_join"]({"user": conduit.DOT["user_id"],
+                                      "channel": conduit.DOT["channel_id"]})
+        self.notify.assert_not_called()
+
+    def test_slack_failures_and_wrong_channel_do_not_callback_browser(self):
+        conduit.SENDERS["dot"] = {"callback_type": "slack"}
+        self.addCleanup(conduit.SENDERS.pop, "dot")
+        reply = MagicMock()
+        with patch.dict(conduit.WORKSPACES, {"test": {"path": str(Path.cwd())}}), patch(
+            "conduit.run_job", return_value=(2, "", "failed")
+        ):
+            self.assertIsNone(conduit.handle_text(self.make_job(sender="dot"), reply, "dot"))
+        self.assertIn("exit_code: 2", reply.call_args.args[0])
+        reply.reset_mock()
+        with patch.dict(conduit.WORKSPACES, {"test": {"path": str(Path.cwd())}}), patch(
+            "conduit.validate_upload_paths", side_effect=ValueError("missing path")
+        ):
+            self.assertIsNone(conduit.handle_text(self.make_upload(sender="dot"), reply, "dot"))
+        self.assertIn("UPLOAD_ERROR", reply.call_args.args[0])
+        reply.reset_mock()
+        self.assertEqual(conduit.handle_text(self.make_job(sender="dot")),
+                         "INVALID_JOB: unauthorized sender")
+        reply.assert_not_called()
+        self.notify.assert_not_called()
+
+    def test_sender_callback_type_defaults_to_browser(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            config.write_text('[senders.old]\ncallback_url = "https://chatgpt.com/c/old"\n'
+                              '[senders.dot]\ncallback_type = "slack"\n', encoding="utf-8")
+            senders = conduit.load_senders(config)
+            self.assertEqual(senders["old"]["callback_url"], "https://chatgpt.com/c/old")
+            self.assertEqual(senders["dot"]["callback_type"], "slack")
+
     def test_dot_reply_routes_to_registered_receiver_without_job_or_drive(self):
         content = "日本語 https://example.com/a?x=1&y=2 C:\\dev\\conduit\\file.txt"
         payload = {"operation": "message", "message_id": "dot-test-001",
@@ -299,7 +427,7 @@ class ConduitTests(unittest.TestCase):
         event = {"channel": conduit.DOT["channel_id"], "user": conduit.DOT["user_id"],
                  "ts": "2.0", "thread_ts": "1.0", "text": json.dumps(payload)}
         cases = [
-            {"channel": "wrong"}, {"user": "wrong"}, {"subtype": "bot_message"},
+            {"channel": "wrong"}, {"user": "wrong"}, {"subtype": "message_changed"},
             {"text": "not JSON"}, {"text": json.dumps({**payload, "extra": 1})},
             {"text": json.dumps({k: v for k, v in payload.items() if k != "content_base64"} | {"content": "hello"})},
             {"text": json.dumps({k: v for k, v in payload.items() if k != "content_base64"})},

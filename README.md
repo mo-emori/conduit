@@ -8,6 +8,15 @@ v0.3 adds an explicit Google Drive upload operation. The current wire requires a
 
 `workspace` selects the local execution path. `sender` independently selects the registered ChatGPT callback URL. Both names must be configured, and legacy messages without `sender` are rejected. The wire never contains a callback URL.
 
+Route 3 uses the existing Job and Upload JSON shapes in `#dot-jobs`. Register dot with:
+
+```toml
+[senders.dot]
+callback_type = "slack"
+```
+
+`callback_type` defaults to `browser` for existing senders, which retain `callback_url`. Slack results for authorized dot messages go to the original channel and parent thread. Codex and Drive success or failure, and recoverable `INVALID_JOB` errors, are posted once as the thread reply; the worker does not add a second acknowledgment. Only Slack events from the configured `[dot]` user with JSON `sender = "dot"` may run dot jobs in `#dot-jobs` or the configured `#codex-jobs` channel. Bot messages must carry that exact Slack user ID; `bot_id` or JSON sender alone does not authorize a request. Ordinary conversation in `#dot-jobs` is ignored; JSON and `CONDUIT-JOB`/`CONDUIT-UPLOAD` attempts retain validation errors. `channel_join` events are ignored. Activating these changes requires restarting the worker; no restart is done by this change.
+
 Configure the existing `My Drive/chatgpt/jobs` folder ID and external OAuth files in `config.toml`:
 
 ```toml

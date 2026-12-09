@@ -48,9 +48,12 @@ def load_senders(path: Path = CONFIG_PATH) -> dict[str, dict[str, str]]:
     if not isinstance(senders, dict):
         raise ValueError("config.toml: senders must be a table")
     for name, sender in senders.items():
-        if not isinstance(sender, dict) or not isinstance(sender.get("callback_url"), str) or not sender["callback_url"]:
+        if not isinstance(sender, dict) or sender.get("callback_type", "browser") not in ("browser", "slack"):
+            raise ValueError(f"config.toml: sender '{name}' has invalid callback_type")
+        if (sender.get("callback_type", "browser") == "browser"
+                and (not isinstance(sender.get("callback_url"), str) or not sender["callback_url"])):
             raise ValueError(f"config.toml: sender '{name}' has no callback_url")
-        if set(sender) != {"callback_url"}:
+        if set(sender) - {"callback_url", "callback_type"} or (sender.get("callback_type") == "slack" and "callback_url" in sender):
             raise ValueError(f"config.toml: sender '{name}' has invalid fields")
     return senders
 
@@ -161,6 +164,21 @@ def callback_result(
         logger.info("CALLBACK END job_id=%s", job_id)
 
 
+def deliver_result(sender: str, message: str, job_id: str, workspace: str,
+                   slack_reply=None) -> None:
+    config = SENDERS[sender]
+    if config.get("callback_type", "browser") == "slack":
+        if slack_reply is None:
+            logger.error("SLACK RESULT ERROR job_id=%s missing authorized thread", job_id)
+            return
+        try:
+            slack_reply(message)
+        except Exception as exc:
+            logger.error("SLACK RESULT ERROR job_id=%s error=%s", job_id, exc)
+        return
+    callback_result(config["callback_url"], message, job_id, workspace)
+
+
 def parse_json_object(text: str) -> dict:
     try:
         value = json.loads(text)
@@ -173,10 +191,13 @@ def parse_json_object(text: str) -> dict:
 
 def handle_dot_message(message: dict) -> None:
     if (message.get("channel") != DOT["channel_id"]
-            or message.get("user") != DOT["user_id"] or message.get("subtype")):
+            or message.get("user") != DOT["user_id"]
+            or message.get("subtype") not in (None, "bot_message")):
         return
     text = message.get("text")
     if not isinstance(text, str):
+        return
+    if not is_protocol_attempt(text):
         return
     try:
         value = parse_json_object(text)
@@ -184,7 +205,8 @@ def handle_dot_message(message: dict) -> None:
                 or value["sender"] != "dot"
                 or not all(isinstance(value[field], str) for field in MESSAGE_FIELDS)
                 or not value["message_id"].strip() or not value["content_base64"]
-                or value["receiver"] not in SENDERS):
+                or value["receiver"] not in SENDERS
+                or SENDERS[value["receiver"]].get("callback_type", "browser") != "browser"):
             raise ValueError("invalid message")
         try:
             content = base64.b64decode(value["content_base64"], validate=True).decode(
@@ -431,7 +453,7 @@ def run_job(job: dict) -> tuple[int, str, str]:
             shutil.rmtree(job_tmp, ignore_errors=True)
 
 
-def handle_text(text: str) -> str:
+def handle_text(text: str, slack_reply=None, authorized_sender: str | None = None) -> str | None:
     stripped = text.strip()
     if stripped == PING or stripped.startswith(f"{PING} *"):
         logger.info("PING PONG")
@@ -443,6 +465,23 @@ def handle_text(text: str) -> str:
         logger.error("Job parse/validation error: %s", exc)
         return f"INVALID_JOB: {exc}"
 
+    sender = value.get("sender")
+    if authorized_sender is not None and sender != authorized_sender:
+        return "INVALID_JOB: unauthorized sender"
+    if (isinstance(sender, str) and sender in SENDERS
+            and SENDERS[sender].get("callback_type", "browser") == "slack"
+            and (slack_reply is None or authorized_sender != sender)):
+        return "INVALID_JOB: unauthorized sender"
+
+    def invalid_result(result: str) -> str | None:
+        if (slack_reply is not None and isinstance(sender, str)
+                and sender in SENDERS and sender == authorized_sender
+                and SENDERS[sender].get("callback_type", "browser") == "slack"):
+            deliver_result(sender, result, str(value.get("job_id", "")),
+                           str(value.get("workspace", "")), slack_reply)
+            return None
+        return result
+
     is_upload = "operation" in value
     try:
         request = parse_upload(value) if is_upload else parse_job_object(value)
@@ -450,7 +489,7 @@ def handle_text(text: str) -> str:
     except ValueError as exc:
         kind = "Upload" if is_upload else "Job"
         logger.error("%s parse/validation error: %s", kind, exc)
-        return f"{'UPLOAD_ERROR' if is_upload else 'INVALID_JOB'}: {exc}"
+        return invalid_result(f"{'UPLOAD_ERROR' if is_upload else 'INVALID_JOB'}: {exc}")
 
     with _job_lock:
         if is_upload:
@@ -495,13 +534,8 @@ def handle_text(text: str) -> str:
                         "UPLOAD ERROR job_id=%s path=%s error=%s",
                         job_id, current_upload_path, log_error,
                     )
-            callback_result(
-                SENDERS[request["sender"]]["callback_url"],
-                result,
-                job_id,
-                request["workspace"],
-            )
-            return result
+            deliver_result(request["sender"], result, job_id, request["workspace"], slack_reply)
+            return None if SENDERS[request["sender"]].get("callback_type") == "slack" else result
 
         job = request
         logger.info("JOB START job_id=%s workspace=%s", job_id, job["workspace"])
@@ -520,13 +554,53 @@ def handle_text(text: str) -> str:
                 exit_code, stderr = 1, stderr or "Codex produced no final message"
             result = (f"job_id: {job_id}; {stderr}" if exit_code == 125
                       else error_message(job_id, exit_code, stderr))
-        callback_result(
-            SENDERS[job["sender"]]["callback_url"],
-            result,
-            job_id,
-            job["workspace"],
-        )
-    return result
+        deliver_result(job["sender"], result, job_id, job["workspace"], slack_reply)
+    return None if SENDERS[job["sender"]].get("callback_type") == "slack" else result
+
+
+def is_protocol_attempt(text: str) -> bool:
+    stripped = text.lstrip()
+    return stripped.startswith(("{", "[", "CONDUIT-JOB", "CONDUIT-UPLOAD"))
+
+
+def receive_message(message: dict, say, channel_id: str) -> None:
+    channel = message.get("channel")
+    if channel == DOT["channel_id"]:
+        if (message.get("user") != DOT["user_id"]
+                or message.get("subtype") not in (None, "bot_message")):
+            return
+        text = message.get("text")
+        if not isinstance(text, str) or not is_protocol_attempt(text):
+            return
+        try:
+            value = parse_json_object(text)
+        except ValueError:
+            value = {}
+        if value.get("operation") == "message":
+            handle_dot_message(message)
+        else:
+            thread_ts = message.get("thread_ts") or message.get("ts")
+            if thread_ts:
+                result = handle_text(text, lambda result: say(text=result, thread_ts=thread_ts),
+                                     authorized_sender="dot")
+                if result is not None:
+                    say(text=result, thread_ts=thread_ts)
+        return
+    if channel != channel_id or message.get("subtype") not in (None, "bot_message"):
+        return
+    text = message.get("text")
+    if not isinstance(text, str):
+        return
+    text = remove_chatgpt_attribution(text)
+    authorized_sender = None
+    if message.get("user") == DOT["user_id"] and DOT["user_id"]:
+        authorized_sender = "dot"
+    result = handle_text(text, authorized_sender=authorized_sender,
+                         slack_reply=(lambda result: say(
+                             text=result, thread_ts=message.get("thread_ts") or message.get("ts")
+                         )) if authorized_sender == "dot" else None)
+    if result is not None:
+        say(text=result, thread_ts=message.get("thread_ts") or message.get("ts"))
 
 
 def main() -> None:
@@ -540,17 +614,14 @@ def main() -> None:
     app = App(token=os.environ["SLACK_BOT_TOKEN"])
     channel_id = os.environ["SLACK_CHANNEL_ID"]
 
-    @app.message(re.compile(r"[\s\S]*"))
+    @app.event("message")
     def receive(message, say):
-        if message.get("channel") == DOT["channel_id"]:
-            handle_dot_message(message)
-            return
-        if message.get("channel") != channel_id:
-            return
-        text = message.get("text")
-        if isinstance(text, str):
-            text = remove_chatgpt_attribution(text)
-            say(text=handle_text(text), thread_ts=message.get("thread_ts") or message.get("ts"))
+        receive_message(message, say, channel_id)
+
+    @app.event("channel_join")
+    def ignore_channel_join(event):
+        logger.debug("channel_join ignored channel=%s user=%s",
+                     event.get("channel"), event.get("user"))
 
     SocketModeHandler(app, os.environ["SLACK_APP_TOKEN"]).start()
 
