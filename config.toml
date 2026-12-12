@@ -20,6 +20,23 @@ callback_url = "https://chatgpt.com/c/6acc0423-c640-83ee-b517-26404553e0a3"
 [senders.dot]
 callback_type = "slack"
 
+[senders.claude-kairos]
+callback_type = "browser"
+browser_provider = "claude"
+callback_url = "https://claude.ai/chat/f78f0eb1-6a62-41b9-8dc7-857ffa672965"
+
+[senders.gde]
+callback_url = "https://chatgpt.com/c/6a6bf49f-71d0-83ee-98f0-7e69dd40aa9e"
+
 [dot]
 channel_id = "C0C8ABT93J7"
 user_id = "U0C6B7D0M51"
+
+[chatgpt]
+user_id = "U0C4J6R3221"
+attribution_user_id = "U0C4T02QR9A"
+
+[claude]
+channel_id = "C0C4J6WMLJH"
+user_id = "U0C4J6R3221"
+mcp_app_id = "A08SF47R6P4"

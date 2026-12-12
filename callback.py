@@ -1,4 +1,4 @@
-"""Minimal ChatGPT Web callback via an existing Chrome CDP session."""
+"""Browser callbacks via an existing Chrome CDP session."""
 
 import time
 
@@ -29,7 +29,9 @@ def _visible(page, selectors):
     return None
 
 
-def notify_chatgpt(target_url: str, message: str) -> None:
+def notify_chatgpt(target_url: str, message: str, provider: str = "chatgpt") -> None:
+    if provider not in ("chatgpt", "claude"):
+        raise ValueError(f"unsupported browser provider: {provider}")
     with sync_playwright() as playwright:
         browser = playwright.chromium.connect_over_cdp(CDP_URL)
         pages = [
@@ -43,13 +45,14 @@ def notify_chatgpt(target_url: str, message: str) -> None:
         page = pages[0]
         page.bring_to_front()
 
-        deadline = time.monotonic() + READY_TIMEOUT_SECONDS
-        while _visible(page, STOP_BUTTON_SELECTORS) is not None:
-            if time.monotonic() >= deadline:
-                raise RuntimeError("ChatGPT ready timeout")
-            page.wait_for_timeout(500)
+        if provider == "chatgpt":
+            deadline = time.monotonic() + READY_TIMEOUT_SECONDS
+            while _visible(page, STOP_BUTTON_SELECTORS) is not None:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("ChatGPT ready timeout")
+                page.wait_for_timeout(500)
 
-        composer = _visible(page, COMPOSER_SELECTORS)
+        composer = _visible(page, ("[contenteditable='true'].tiptap[role='textbox']",)) if provider == "claude" else _visible(page, COMPOSER_SELECTORS)
         if composer is None:
             raise RuntimeError("composer not found")
         if (composer.inner_text() or "").strip():
@@ -57,7 +60,7 @@ def notify_chatgpt(target_url: str, message: str) -> None:
 
         composer.focus()
         page.keyboard.insert_text(message)
-        send_button = _visible(page, SEND_BUTTON_SELECTORS)
+        send_button = _visible(page, ("button[data-testid='chat-input-send']",)) if provider == "claude" else _visible(page, SEND_BUTTON_SELECTORS)
         if send_button is None or not send_button.is_enabled():
             raise RuntimeError("send button unavailable")
         send_button.click()

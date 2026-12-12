@@ -1,5 +1,23 @@
 # conduit System Design v0.3
 
+## Step 3: Claude.ai reverse message ingress
+
+The Claude connector test at Slack timestamp `1797073366.980029` in
+`C0C4J6WMLJH` returned history metadata `user=U0C4J6R3221`,
+`app_id=A08SF47R6P4`, and `mcp_app={id:A08SF47R6P4,name:Claude}`.
+Its `blocks` contain a `mcp_attribution_footer` context block with the
+connector suffix `*使用して送信されました* Claude`; the visible text alone is
+spoofable. The plain test text correctly failed JSON parsing.
+
+For reverse `message` delivery, conduit verifies the exact Slack timestamp via
+history and requires those platform fields, the configured channel and user,
+and the footer block. It then removes the exact suffix and parses only the
+five-field Base64 wire. The sender must be `claude-kairos`; the receiver must
+be the registered ChatGPT browser sender `conduit`. The destination URL comes only from
+configuration. Invalid or unverified messages cause no callback and no reply.
+History lookup failure also fails closed. This route never starts a Job or
+Upload. A live Claude-to-ChatGPT callback remains to be tested.
+
 **Date:** 2026-10-06  
 **Project:** `conduit`
 
@@ -302,6 +320,10 @@ The current implementation has three routes. This section records current behavi
 | 3: dot to Codex | Dot Job or Upload in `#dot-jobs` or authorized `#codex-jobs` | One result in the original Slack channel and top-level job thread | Job, chaining, validation, fixture, and upload observations below |
 
 Registered senders may specify `callback_type = "browser"` or `"slack"`. Omission defaults to `browser` and requires the existing `callback_url`; `[senders.dot]` uses `callback_type = "slack"` without a URL. The Job, Upload, ping, and dot `message` wire shapes have not changed. Slack event metadata supplies the result channel and parent thread; JSON cannot choose a callback destination.
+
+Step 1 Claude browser callback: browser senders may set `browser_provider = "claude"`; omission defaults to `chatgpt`. Local `claude-kairos` is registered to `https://claude.ai/chat/f78f0eb1-6a62-41b9-8dc7-857ffa672965`. The existing CDP session must contain exactly one tab matching that registered URL. Claude delivery selects its visible editable composer and send button, rejects a nonempty composer or ambiguous controls, and does not change ChatGPT or dot delivery. This step does not add Claude Slack message ingress or change any wire format. Loading the change requires a worker restart.
+
+Step 2 adds ChatGPT-to-Claude `message` ingress in existing `#codex-jobs` (`C0C4J6WMLJH`). The observed ChatGPT Slack delivery appears under event user `U0C4J6R3221` with attribution marker `<@U0C4T02QR9A>`; `[chatgpt]` config pins both IDs. Authorization requires the configured channel, actual event user, supported message subtype, and exact attribution marker. JSON `sender` alone is never authority. The wire has exactly `operation`, `message_id`, `sender`, `receiver`, `content_base64`: operation is `message`, sender is the registered ChatGPT browser sender `conduit`, and receiver must be a registered Claude browser sender (`claude-kairos` locally). The existing strict Base64 and UTF-8 checks apply. The callback URL comes only from receiver registration, and the delivered text includes ChatGPT, message ID, Slack channel, and parent thread attribution. Invalid message attempts are ignored without callback or Slack acknowledgment. This route does not run Codex or Drive operations, add Claude-origin ingress, or create an automatic reply loop. Existing dot message, Job, Upload, and PING routes remain separate. Restart is required before E2E; no live Claude message is sent by Step 2 implementation.
 
 Route 3 requires the event's actual Slack user to be configured dot user `U0C6B7D0M51` and the JSON `sender` to be `dot`. This authorizes Job and Upload requests in configured `#dot-jobs` (`C0C8ABT93J7`) and `#codex-jobs` (`C0C4J6WMLJH`). A `bot_id` or JSON sender by itself does not authorize execution. Ordinary conversation in `#dot-jobs` is ignored; JSON and `CONDUIT-JOB`/`CONDUIT-UPLOAD` protocol attempts still receive strict validation. `channel_join` events are ignored. For authorized route 3 requests, Codex or Drive success/failure, and recoverable `INVALID_JOB` errors, are posted once in the original top-level job thread, without a separate acknowledgment. Route 2 retains browser callbacks. No new delivery state or retry was added.
 

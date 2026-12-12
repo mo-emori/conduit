@@ -1,5 +1,23 @@
 # conduit
 
+## Claude.ai to ChatGPT message ingress
+
+In `#codex-jobs`, Claude may send a standalone five-field JSON `message` with
+`sender="claude-kairos"`, a registered ChatGPT `receiver` such as `conduit`, and
+UTF-8 content encoded in `content_base64`. Encode and JSON-serialize in the
+same sending tool call. Conduit verifies the exact Slack message by timestamp
+through `conversations.replies`, requiring the configured channel and user,
+Claude's Slack `app_id` and `mcp_app.id`, and the connector attribution block.
+It strips only that verified footer, then delivers to the registered browser
+callback. No Slack reply, Codex Job, or Upload is triggered. A JSON sender or
+visible `Claude` text by itself grants no authority. If Slack omits this MCP
+metadata, delivery is intentionally skipped.
+
+For E2E: send a valid wire from Claude.ai to `#codex-jobs`, then verify one
+ChatGPT callback containing the message ID, Slack thread, and decoded content.
+Repeat with a human-authored copy of the same text and confirm no callback.
+Check the conduit log for `CLAUDE MESSAGE` and no Job or Upload entry.
+
 For dot replies, set `[dot]` in `config.toml` with `channel_id = "C0C8ABT93J7"` and `user_id = "U0C6B7D0M51"`. Keep `.env` `SLACK_CHANNEL_ID` on `#codex-jobs`. Add the Slack app bot to `#dot-jobs` and enable message event subscription for that channel; verify Socket Mode delivery after restarting the Worker.
 
 Dot replies in `#dot-jobs` use exactly `{"operation":"message","message_id":"...","sender":"dot","receiver":"conduit","content_base64":"<UTF-8 Base64>"}`. Dot must generate the Base64 with a tool or programmatic conversion and verify it by reverse decoding; never guess it manually. The Worker strictly decodes the field and forwards the original text to the registered ChatGPT callback. The old `content` field is rejected. ChatGPT-to-dot instructions still mention dot normally; this change does not alter outbound Slack text.
@@ -16,6 +34,10 @@ callback_type = "slack"
 ```
 
 `callback_type` defaults to `browser` for existing senders, which retain `callback_url`. Slack results for authorized dot messages go to the original channel and parent thread. Codex and Drive success or failure, and recoverable `INVALID_JOB` errors, are posted once as the thread reply; the worker does not add a second acknowledgment. Only Slack events from the configured `[dot]` user with JSON `sender = "dot"` may run dot jobs in `#dot-jobs` or the configured `#codex-jobs` channel. Bot messages must carry that exact Slack user ID; `bot_id` or JSON sender alone does not authorize a request. Ordinary conversation in `#dot-jobs` is ignored; JSON and `CONDUIT-JOB`/`CONDUIT-UPLOAD` attempts retain validation errors. `channel_join` events are ignored. Activating these changes requires restarting the worker; no restart is done by this change.
+
+Browser senders default to `browser_provider = "chatgpt"`. The local `claude-kairos` sender uses `callback_type = "browser"`, `browser_provider = "claude"`, and its registered Claude chat URL. The callback uses the existing Chrome CDP session and requires exactly one tab at that URL, an empty visible Claude composer, and an enabled send button. No new wire fields or Claude Slack message ingress are included. A worker restart is required to load sender config and code changes.
+
+Step 2 ChatGPT-to-Claude ingress uses the existing `#codex-jobs` channel (`SLACK_CHANNEL_ID=C0C4J6WMLJH`). `[chatgpt]` in `config.toml` records the observed Slack event `user_id = "U0C4J6R3221"` and ChatGPT attribution `attribution_user_id = "U0C4T02QR9A"`. Both must match. Send a standalone JSON object with exactly `{"operation":"message","message_id":"chatgpt-claude-001","sender":"conduit","receiver":"claude-kairos","content_base64":"<UTF-8 Base64>"}` followed by the normal ChatGPT Slack attribution suffix. Generate Base64 programmatically and verify its reverse decoding. The worker resolves `claude-kairos` through `config.toml` and delivers decoded text with Slack thread attribution to its registered Claude browser callback. The message route ignores malformed or unauthorized messages, sends no automatic Slack reply, and does not accept Claude-origin ingress. A worker restart is required before E2E; this change does not perform one.
 
 Configure the existing `My Drive/chatgpt/jobs` folder ID and external OAuth files in `config.toml`:
 

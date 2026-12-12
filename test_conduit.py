@@ -402,6 +402,22 @@ class ConduitTests(unittest.TestCase):
             self.assertEqual(senders["old"]["callback_url"], "https://chatgpt.com/c/old")
             self.assertEqual(senders["dot"]["callback_type"], "slack")
 
+    def test_claude_browser_sender_dispatch(self):
+        with patch.dict(conduit.SENDERS, {"claude-kairos": {
+            "callback_type": "browser", "browser_provider": "claude",
+            "callback_url": "https://claude.ai/chat/target"}}):
+            conduit.deliver_result("claude-kairos", "done", "job", "kairos")
+        self.notify.assert_called_once_with("https://claude.ai/chat/target", "done", "claude")
+
+    def test_browser_provider_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            for body in ('[senders.a]\ncallback_url = "https://claude.ai/chat/x"\nbrowser_provider = "other"\n',
+                         '[senders.a]\ncallback_type = "slack"\nbrowser_provider = "claude"\n'):
+                config.write_text(body, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    conduit.load_senders(config)
+
     def test_dot_reply_routes_to_registered_receiver_without_job_or_drive(self):
         content = "日本語 https://example.com/a?x=1&y=2 C:\\dev\\conduit\\file.txt"
         payload = {"operation": "message", "message_id": "dot-test-001",
@@ -448,6 +464,78 @@ class ConduitTests(unittest.TestCase):
         self.notify.assert_not_called()
         run_job.assert_not_called()
         upload.assert_not_called()
+
+    def test_chatgpt_message_to_registered_claude_and_spoof_rejection(self):
+        say = MagicMock()
+        payload = {"operation": "message", "message_id": "chatgpt-001",
+                   "sender": "conduit", "receiver": "claude-kairos",
+                   "content_base64": base64.b64encode("Hello Claude".encode()).decode()}
+        event = {"channel": "C-CODEX", "user": conduit.CHATGPT["user_id"],
+                 "ts": "2.0", "thread_ts": "1.0", "text": json.dumps(payload) +
+                 "\n*使用して送信されました* <@" + conduit.CHATGPT["attribution_user_id"] + ">"}
+        with patch("conduit.run_job") as run_job, patch("conduit.upload_files") as upload:
+            conduit.receive_message(event, say, "C-CODEX")
+            self.notify.assert_called_once()
+            self.assertEqual(self.notify.call_args.args[0],
+                             conduit.SENDERS["claude-kairos"]["callback_url"])
+            self.assertEqual(self.notify.call_args.args[2], "claude")
+            self.assertIn("thread: 1.0", self.notify.call_args.args[1])
+            self.assertTrue(self.notify.call_args.args[1].endswith("\nHello Claude"))
+            self.notify.reset_mock()
+            for change in ({"user": "U-SPOOF"}, {"user": conduit.DOT["user_id"]},
+                           {"channel": "C-OTHER"}, {"subtype": "message_changed"},
+                           {"text": json.dumps(payload)},
+                           {"text": json.dumps(payload) + "\n*使用して送信されました* <@U-SPOOF>"},
+                           {"text": json.dumps({**payload, "sender": "kairos"}) + event["text"][len(json.dumps(payload)):]},
+                           {"text": json.dumps({**payload, "receiver": "test"}) + event["text"][len(json.dumps(payload)):]},
+                           {"text": json.dumps({**payload, "callback_url": "https://evil.example"}) + event["text"][len(json.dumps(payload)):]},
+                           {"text": json.dumps({**payload, "content_base64": "%%%"}) + event["text"][len(json.dumps(payload)):]}):
+                with self.subTest(change=change):
+                    conduit.receive_message({**event, **change}, say, "C-CODEX")
+                    self.notify.assert_not_called()
+            run_job.assert_not_called()
+            upload.assert_not_called()
+
+    def test_claude_history_identity_and_spoof_rejection(self):
+        payload = {"operation": "message", "message_id": "claude-001",
+                   "sender": "claude-kairos", "receiver": "conduit",
+                   "content_base64": base64.b64encode("Hello ChatGPT".encode()).decode()}
+        text = json.dumps(payload) + conduit.CLAUDE_FOOTER
+        event = {"channel": conduit.CLAUDE["channel_id"],
+                 "user": conduit.CLAUDE["user_id"], "ts": "1797073366.980029",
+                 "text": text}
+        original = {**event, "app_id": conduit.CLAUDE["mcp_app_id"],
+                    "mcp_app": {"id": conduit.CLAUDE["mcp_app_id"], "name": "Claude"},
+                    "blocks": [{"type": "rich_text", "elements": []},
+                               {"type": "context", "block_id": "mcp_attribution_footer",
+                                "elements": [{"type": "mrkdwn", "text": conduit.CLAUDE_FOOTER.strip(),
+                                              "verbatim": False}]}]}
+        say = MagicMock()
+        lookup = MagicMock(return_value=[original])
+        conduit.receive_message(event, say, conduit.CLAUDE["channel_id"], lookup)
+        self.notify.assert_called_once()
+        self.assertEqual(self.notify.call_args.args[0], conduit.SENDERS["conduit"]["callback_url"])
+        self.assertTrue(self.notify.call_args.args[1].endswith("\nHello ChatGPT"))
+        say.assert_not_called()
+        self.notify.reset_mock()
+        for altered in ({"app_id": None}, {"mcp_app": None},
+                        {"mcp_app": {"id": "other", "name": "Claude"}},
+                        {"user": "other"}, {"blocks": []},
+                        {"text": json.dumps({**payload, "sender": "conduit"}) + conduit.CLAUDE_FOOTER},
+                        {"text": json.dumps({**payload, "receiver": "kairos"}) + conduit.CLAUDE_FOOTER},
+                        {"text": json.dumps({**payload, "receiver": "claude-kairos"}) + conduit.CLAUDE_FOOTER},
+                        {"text": json.dumps({**payload, "content_base64": "%%%"}) + conduit.CLAUDE_FOOTER}):
+            with self.subTest(altered=altered):
+                lookup.return_value = [{**original, **altered}]
+                conduit.receive_message(event, say, conduit.CLAUDE["channel_id"], lookup)
+                self.notify.assert_not_called()
+        lookup.return_value = [original]
+        for changed in ({"channel": "other"}, {"user": "other"},
+                        {"subtype": "message_changed"}, {"ts": "other"}):
+            with self.subTest(changed=changed):
+                conduit.receive_message({**event, **changed}, say,
+                                        conduit.CLAUDE["channel_id"], lookup)
+                self.notify.assert_not_called()
 
     def test_dot_invalid_json_logs_position_without_payload_or_callback(self):
         secret = "SECRET_PAYLOAD https://example.com/token"

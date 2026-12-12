@@ -53,7 +53,9 @@ def load_senders(path: Path = CONFIG_PATH) -> dict[str, dict[str, str]]:
         if (sender.get("callback_type", "browser") == "browser"
                 and (not isinstance(sender.get("callback_url"), str) or not sender["callback_url"])):
             raise ValueError(f"config.toml: sender '{name}' has no callback_url")
-        if set(sender) - {"callback_url", "callback_type"} or (sender.get("callback_type") == "slack" and "callback_url" in sender):
+        if (set(sender) - {"callback_url", "callback_type", "browser_provider"}
+                or (sender.get("callback_type") == "slack" and ("callback_url" in sender or "browser_provider" in sender))
+                or sender.get("browser_provider", "chatgpt") not in ("chatgpt", "claude")):
             raise ValueError(f"config.toml: sender '{name}' has invalid fields")
     return senders
 
@@ -70,7 +72,10 @@ WORKSPACES = load_workspaces()
 SENDERS = load_senders()
 JOB_PATH_PREPEND = load_job_path_prepend()
 with CONFIG_PATH.open("rb") as _config_file:
-    DOT = tomllib.load(_config_file)["dot"]
+    _identity_config = tomllib.load(_config_file)
+    DOT = _identity_config["dot"]
+    CHATGPT = _identity_config["chatgpt"]
+    CLAUDE = _identity_config["claude"]
 
 PING = "LOCAL-AGENT PING"
 PONG = "LOCAL-AGENT PONG — Worker ready"
@@ -79,7 +84,7 @@ UPLOAD_FIELDS = {"operation", "job_id", "workspace", "sender", "paths"}
 MESSAGE_FIELDS = {"operation", "message_id", "sender", "receiver", "content_base64"}
 ENV_KEYS = ("SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_CHANNEL_ID")
 CHATGPT_ATTRIBUTION = re.compile(
-    r"\s+\*使用して送信されました\*\s+<@U[A-Z0-9]+>\s*\Z"
+    r"\s+\*使用して送信されました\*\s+<@(U[A-Z0-9]+)>\s*\Z"
 )
 _job_lock = threading.Lock()
 logger = logging.getLogger("conduit")
@@ -147,14 +152,23 @@ def remove_chatgpt_attribution(text: str) -> str:
     return CHATGPT_ATTRIBUTION.sub("", text)
 
 
+def has_trusted_chatgpt_attribution(text: str) -> bool:
+    match = CHATGPT_ATTRIBUTION.search(text)
+    return match is not None and match.group(1) == CHATGPT["attribution_user_id"]
+
+
 def callback_result(
-    target_url: str, message: str, job_id: str, workspace: str
+    target_url: str, message: str, job_id: str, workspace: str,
+    browser_provider: str = "chatgpt"
 ) -> None:
     logger.info(
         "CALLBACK START job_id=%s workspace=%s", job_id, workspace
     )
     try:
-        notify_chatgpt(target_url, message)
+        if browser_provider == "chatgpt":
+            notify_chatgpt(target_url, message)
+        else:
+            notify_chatgpt(target_url, message, browser_provider)
     except Exception as exc:
         concise_error = str(exc).replace("\r", " ").replace("\n", " ")
         logger.error(
@@ -176,7 +190,8 @@ def deliver_result(sender: str, message: str, job_id: str, workspace: str,
         except Exception as exc:
             logger.error("SLACK RESULT ERROR job_id=%s error=%s", job_id, exc)
         return
-    callback_result(config["callback_url"], message, job_id, workspace)
+    callback_result(config["callback_url"], message, job_id, workspace,
+                    config.get("browser_provider", "chatgpt"))
 
 
 def parse_json_object(text: str) -> dict:
@@ -231,6 +246,110 @@ def handle_dot_message(message: dict) -> None:
                 value["message_id"], value["receiver"], thread_ts)
     callback_result(SENDERS[value["receiver"]]["callback_url"], result,
                     value["message_id"], "dot-jobs")
+
+
+def handle_chatgpt_message(message: dict, channel_id: str) -> None:
+    if (message.get("channel") != channel_id
+            or message.get("user") != CHATGPT["user_id"]
+            or message.get("subtype") not in (None, "bot_message")):
+        return
+    text = message.get("text")
+    if not isinstance(text, str) or not has_trusted_chatgpt_attribution(text):
+        return
+    text = remove_chatgpt_attribution(text)
+    try:
+        value = parse_json_object(text)
+        if (set(value) != MESSAGE_FIELDS or value["operation"] != "message"
+                or value["sender"] != "conduit"
+                or not all(isinstance(value[field], str) for field in MESSAGE_FIELDS)
+                or not value["message_id"].strip() or not value["content_base64"]
+                or value["sender"] not in SENDERS
+                or SENDERS[value["sender"]].get("callback_type", "browser") != "browser"
+                or SENDERS[value["sender"]].get("browser_provider", "chatgpt") != "chatgpt"
+                or value["receiver"] not in SENDERS
+                or SENDERS[value["receiver"]].get("callback_type", "browser") != "browser"
+                or SENDERS[value["receiver"]].get("browser_provider", "chatgpt") != "claude"):
+            raise ValueError("invalid message")
+        try:
+            content = base64.b64decode(value["content_base64"], validate=True).decode(
+                "utf-8", errors="strict"
+            )
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("invalid message content") from exc
+        if not content:
+            raise ValueError("empty message content")
+    except ValueError as exc:
+        logger.info("CHATGPT MESSAGE IGNORED: %s", exc)
+        return
+    thread_ts = message.get("thread_ts") or message.get("ts")
+    result = (f"From ChatGPT (message_id: {value['message_id']}, Slack channel: "
+              f"{channel_id}, thread: {thread_ts}):\n{content}")
+    logger.info("CHATGPT MESSAGE message_id=%s receiver=%s thread_ts=%s",
+                value["message_id"], value["receiver"], thread_ts)
+    callback_result(SENDERS[value["receiver"]]["callback_url"], result,
+                    value["message_id"], "codex-jobs", "claude")
+
+
+CLAUDE_FOOTER = " *使用して送信されました* Claude"
+
+
+def handle_claude_message(message: dict, lookup) -> None:
+    if (message.get("channel") != CLAUDE["channel_id"]
+            or message.get("user") != CLAUDE["user_id"]
+            or message.get("subtype") is not None
+            or not isinstance(message.get("ts"), str)):
+        return
+    # Event text and JSON are untrusted until Slack history confirms the MCP app.
+    try:
+        history = lookup(message["channel"], message["ts"],
+                         message.get("thread_ts") or message["ts"])
+        original = next((item for item in history if item.get("ts") == message["ts"]), None)
+    except Exception as exc:
+        logger.info("CLAUDE MESSAGE IGNORED: history lookup failed: %s", type(exc).__name__)
+        return
+    if (not isinstance(original, dict)
+            or original.get("user") != CLAUDE["user_id"]
+            or original.get("app_id") != CLAUDE["mcp_app_id"]
+            or not isinstance(original.get("mcp_app"), dict)
+            or original["mcp_app"].get("id") != CLAUDE["mcp_app_id"]
+            or original["mcp_app"].get("name") != "Claude"):
+        return
+    text = original.get("text")
+    blocks = original.get("blocks")
+    if not isinstance(text, str) or not isinstance(blocks, list):
+        return
+    footer = next((block for block in blocks if isinstance(block, dict)
+                   and block.get("block_id") == "mcp_attribution_footer"), None)
+    if (not isinstance(footer, dict) or footer.get("type") != "context"
+            or footer.get("elements") != [{"type": "mrkdwn",
+                                            "text": CLAUDE_FOOTER.strip(),
+                                            "verbatim": False}]
+            or not text.endswith(CLAUDE_FOOTER)):
+        return
+    try:
+        value = parse_json_object(text[:-len(CLAUDE_FOOTER)])
+        if (set(value) != MESSAGE_FIELDS or value["operation"] != "message"
+                or value["sender"] != "claude-kairos"
+                or not all(isinstance(value[field], str) for field in MESSAGE_FIELDS)
+                or not value["message_id"].strip() or not value["content_base64"]
+                or value["receiver"] != "conduit"
+                or value["receiver"] not in SENDERS
+                or SENDERS[value["receiver"]].get("callback_type", "browser") != "browser"
+                or SENDERS[value["receiver"]].get("browser_provider", "chatgpt") != "chatgpt"):
+            raise ValueError("invalid message")
+        content = base64.b64decode(value["content_base64"], validate=True).decode("utf-8")
+        if not content:
+            raise ValueError("empty message content")
+    except (ValueError, binascii.Error):
+        logger.info("CLAUDE MESSAGE IGNORED: invalid wire ts=%s", message["ts"])
+        return
+    thread_ts = original.get("thread_ts") or original["ts"]
+    result = (f"From Claude (message_id: {value['message_id']}, Slack channel: "
+              f"{CLAUDE['channel_id']}, thread: {thread_ts}):\n{content}")
+    logger.info("CLAUDE MESSAGE message_id=%s receiver=%s thread_ts=%s",
+                value["message_id"], value["receiver"], thread_ts)
+    callback_result(SENDERS[value["receiver"]]["callback_url"], result,
+                    value["message_id"], "codex-jobs")
 
 
 def validate_drive_inputs(inputs: object) -> None:
@@ -563,7 +682,7 @@ def is_protocol_attempt(text: str) -> bool:
     return stripped.startswith(("{", "[", "CONDUIT-JOB", "CONDUIT-UPLOAD"))
 
 
-def receive_message(message: dict, say, channel_id: str) -> None:
+def receive_message(message: dict, say, channel_id: str, claude_lookup=None) -> None:
     channel = message.get("channel")
     if channel == DOT["channel_id"]:
         if (message.get("user") != DOT["user_id"]
@@ -591,6 +710,22 @@ def receive_message(message: dict, say, channel_id: str) -> None:
     text = message.get("text")
     if not isinstance(text, str):
         return
+    if (channel == CLAUDE["channel_id"] and message.get("user") == CLAUDE["user_id"]
+            and (text.endswith(CLAUDE_FOOTER)
+                 or message.get("app_id") == CLAUDE["mcp_app_id"])):
+        if claude_lookup is not None:
+            handle_claude_message(message, claude_lookup)
+        return
+    if (message.get("user") == CHATGPT["user_id"]
+            and has_trusted_chatgpt_attribution(text)):
+        stripped = remove_chatgpt_attribution(text)
+        try:
+            value = parse_json_object(stripped)
+        except ValueError:
+            value = {}
+        if value.get("operation") == "message":
+            handle_chatgpt_message(message, channel_id)
+            return
     text = remove_chatgpt_attribution(text)
     authorized_sender = None
     if message.get("user") == DOT["user_id"] and DOT["user_id"]:
@@ -616,7 +751,12 @@ def main() -> None:
 
     @app.event("message")
     def receive(message, say):
-        receive_message(message, say, channel_id)
+        def lookup(channel, ts, thread_ts):
+            response = app.client.conversations_replies(
+                channel=channel, ts=thread_ts, oldest=ts, latest=ts,
+                inclusive=True, limit=2)
+            return response["messages"]
+        receive_message(message, say, channel_id, lookup)
 
     @app.event("channel_join")
     def ignore_channel_join(event):
