@@ -73,16 +73,39 @@ SENDERS = load_senders()
 JOB_PATH_PREPEND = load_job_path_prepend()
 with CONFIG_PATH.open("rb") as _config_file:
     _identity_config = tomllib.load(_config_file)
-    DOT = _identity_config["dot"]
-    CHATGPT = _identity_config["chatgpt"]
-    CLAUDE = _identity_config["claude"]
+    if any(key in _identity_config for key in ("dot", "chatgpt", "claude")):
+        raise ValueError("config.toml: legacy identity tables conflict with [slack.identities]")
+    SLACK = _identity_config.get("slack")
+    if not isinstance(SLACK, dict) or set(SLACK) != {"channels", "identities"}:
+        raise ValueError("config.toml: slack requires channels and identities tables")
+    channels = SLACK["channels"]
+    identities = SLACK["identities"]
+    if (not isinstance(channels, dict) or set(channels) != {"codex", "dot"}
+            or not all(isinstance(item, str) and item.strip() for item in channels.values())
+            or channels["codex"] == channels["dot"]):
+        raise ValueError("config.toml: slack.channels requires distinct nonempty codex and dot IDs")
+    required = {"chatgpt": {"user_id", "attribution_user_id"},
+                "claude": {"user_id", "mcp_app_id"}, "dot": {"user_id"}}
+    if (not isinstance(identities, dict) or set(identities) != set(required)
+            or any(not isinstance(identities[name], dict) or set(identities[name]) != fields
+                   or not all(isinstance(v, str) and v.strip() for v in identities[name].values())
+                   for name, fields in required.items())):
+        raise ValueError("config.toml: invalid slack.identities")
+    SLACK = _identity_config["slack"]
+    CHANNELS = SLACK["channels"]
+    DOT = {**SLACK["identities"]["dot"], "channel_id": CHANNELS["dot"]}
+    CHATGPT = SLACK["identities"]["chatgpt"]
+    CLAUDE = {**SLACK["identities"]["claude"], "channel_id": CHANNELS["codex"]}
 
 PING = "LOCAL-AGENT PING"
 PONG = "LOCAL-AGENT PONG — Worker ready"
 JOB_FIELDS = {"job_id", "workspace", "sender", "instruction_base64"}
+JOB_OPTIONAL_FIELDS = {"actor", "drive_inputs"}
+JOB_ACTORS = {"codex", "claude-code"}
 UPLOAD_FIELDS = {"operation", "job_id", "workspace", "sender", "paths"}
 MESSAGE_FIELDS = {"operation", "message_id", "sender", "receiver", "content_base64"}
-ENV_KEYS = ("SLACK_BOT_TOKEN", "SLACK_APP_TOKEN", "SLACK_CHANNEL_ID")
+ENV_KEYS = ("SLACK_BOT_TOKEN", "SLACK_APP_TOKEN")
+DOTENV_KEYS = ENV_KEYS + ("SLACK_CHANNEL_ID",)
 CHATGPT_ATTRIBUTION = re.compile(
     r"\s+\*使用して送信されました\*\s+<@(U[A-Z0-9]+)>\s*\Z"
 )
@@ -115,7 +138,7 @@ def load_dotenv(path: Path | None = None) -> None:
     for line in env_path.read_text(encoding="utf-8").splitlines():
         key, separator, value = line.partition("=")
         key = key.strip()
-        if separator and key in ENV_KEYS and key not in os.environ:
+        if separator and key in DOTENV_KEYS and key not in os.environ:
             os.environ[key] = value.strip()
 
 
@@ -143,9 +166,24 @@ def build_job_env(job_tmp: Path) -> dict[str, str]:
     return env
 
 
-def error_message(job_id: object, exit_code: int, stderr: str) -> str:
-    tail = "\n".join(stderr.splitlines()[-20:]) or "(no stderr)"
-    return f"job_id: {job_id}\nexit_code: {exit_code}\nstderr:\n{tail}"
+def diagnostic_tail(value: str) -> str:
+    for key in ENV_KEYS:
+        secret = os.environ.get(key, "")
+        if secret:
+            value = value.replace(secret, "[REDACTED]")
+    value = re.sub(
+        r"(?i)\b(authorization\s*:\s*bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)\s*[:=]\s*)[^\s,;]+",
+        r"\1[REDACTED]", value,
+    )
+    tail = "\n".join(value.splitlines()[-20:])
+    return ("[truncated]\n" + tail[-4000:] if len(tail) > 4000 else tail) or "(empty)"
+
+
+def error_message(job_id: object, actor: str, exit_code: int,
+                  stdout: str, stderr: str) -> str:
+    return (f"job_id: {job_id}\nactor: {actor}\nexit_code: {exit_code}"
+            f"\nstdout:\n{diagnostic_tail(stdout)}"
+            f"\nstderr:\n{diagnostic_tail(stderr)}")
 
 
 def remove_chatgpt_attribution(text: str) -> str:
@@ -204,6 +242,69 @@ def parse_json_object(text: str) -> dict:
     return value
 
 
+def parse_browser_message(text: str, source_provider: str, destination_provider: str) -> tuple[dict, str]:
+    value = parse_json_object(text)
+    if set(value) != MESSAGE_FIELDS or value.get("operation") != "message":
+        raise ValueError("invalid five-field message wire")
+    if not all(isinstance(value[field], str) for field in MESSAGE_FIELDS):
+        raise ValueError("message fields must be strings")
+    if not value["message_id"].strip() or not value["sender"].strip() or not value["receiver"].strip():
+        raise ValueError("message_id, sender and receiver must be nonempty")
+    for endpoint, provider in (("sender", source_provider), ("receiver", destination_provider)):
+        name = value[endpoint]
+        config = SENDERS.get(name)
+        if not config or config.get("callback_type", "browser") != "browser":
+            raise ValueError(f"{endpoint} must be a registered browser endpoint")
+        if config.get("browser_provider", "chatgpt") != provider:
+            raise ValueError(f"{endpoint} has wrong browser provider")
+    try:
+        content = base64.b64decode(value["content_base64"], validate=True).decode("utf-8", errors="strict")
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("invalid message content") from exc
+    if not content:
+        raise ValueError("empty message content")
+    return value, content
+
+
+def safe_message_id(value: object) -> str:
+    if isinstance(value, dict) and isinstance(value.get("message_id"), str):
+        candidate = value["message_id"]
+        if re.fullmatch(r"[A-Za-z0-9_.:-]{1,100}", candidate):
+            return candidate
+    return "unavailable"
+
+
+def deliver_browser_message(value: dict, content: str, source: str,
+                            channel: str, thread_ts: str, workspace: str) -> None:
+    result = (f"From {source} (sender: {value['sender']}, message_id: {value['message_id']}, "
+              f"Slack channel: {channel}, thread: {thread_ts}):\n{content}")
+    receiver = SENDERS[value["receiver"]]
+    logger.info("%s MESSAGE message_id=%s sender=%s receiver=%s thread_ts=%s",
+                source.upper(), value["message_id"], value["sender"], value["receiver"], thread_ts)
+    callback_result(receiver["callback_url"], result, value["message_id"], workspace,
+                    receiver.get("browser_provider", "chatgpt"))
+
+
+def parse_dot_message(text: str) -> tuple[dict, str]:
+    value = parse_json_object(text)
+    if set(value) != MESSAGE_FIELDS or value.get("operation") != "message" or value.get("sender") != "dot":
+        raise ValueError("invalid dot message wire")
+    if not all(isinstance(value[field], str) for field in MESSAGE_FIELDS):
+        raise ValueError("message fields must be strings")
+    if not value["message_id"].strip() or not value["receiver"].strip():
+        raise ValueError("message_id and receiver must be nonempty")
+    receiver = SENDERS.get(value["receiver"])
+    if not receiver or receiver.get("callback_type", "browser") != "browser" or receiver.get("browser_provider", "chatgpt") != "chatgpt":
+        raise ValueError("receiver must be a registered ChatGPT browser endpoint")
+    try:
+        content = base64.b64decode(value["content_base64"], validate=True).decode("utf-8", errors="strict")
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("invalid message content") from exc
+    if not content:
+        raise ValueError("empty message content")
+    return value, content
+
+
 def handle_dot_message(message: dict) -> None:
     if (message.get("channel") != DOT["channel_id"]
             or message.get("user") != DOT["user_id"]
@@ -216,36 +317,19 @@ def handle_dot_message(message: dict) -> None:
         return
     try:
         value = parse_json_object(text)
-        if (set(value) != MESSAGE_FIELDS or value["operation"] != "message"
-                or value["sender"] != "dot"
-                or not all(isinstance(value[field], str) for field in MESSAGE_FIELDS)
-                or not value["message_id"].strip() or not value["content_base64"]
-                or value["receiver"] not in SENDERS
-                or SENDERS[value["receiver"]].get("callback_type", "browser") != "browser"):
-            raise ValueError("invalid message")
-        try:
-            content = base64.b64decode(value["content_base64"], validate=True).decode(
-                "utf-8", errors="strict"
-            )
-        except (binascii.Error, ValueError) as exc:
-            raise ValueError("invalid message content") from exc
-        if not content:
-            raise ValueError("empty message content")
+        if value.get("sender") != "dot":
+            raise ValueError("sender does not match authenticated dot source")
+        value, content = parse_dot_message(text)
     except ValueError as exc:
         if isinstance(exc.__cause__, json.JSONDecodeError):
             cause = exc.__cause__
             logger.info("DOT MESSAGE IGNORED: invalid JSON ts=%s reason=%s line=%s col=%s",
                         message.get("ts"), cause.msg, cause.lineno, cause.colno)
         else:
-            logger.info("DOT MESSAGE IGNORED: %s", exc)
+            logger.info("DOT MESSAGE IGNORED message_id=%s reason=%s", safe_message_id(locals().get("value")), exc)
         return
     thread_ts = message.get("thread_ts") or message.get("ts")
-    result = (f"From dot (message_id: {value['message_id']}, Slack channel: "
-              f"{DOT['channel_id']}, thread: {thread_ts}):\n{content}")
-    logger.info("DOT MESSAGE message_id=%s receiver=%s thread_ts=%s",
-                value["message_id"], value["receiver"], thread_ts)
-    callback_result(SENDERS[value["receiver"]]["callback_url"], result,
-                    value["message_id"], "dot-jobs")
+    deliver_browser_message(value, content, "dot", DOT["channel_id"], thread_ts, "dot-jobs")
 
 
 def handle_chatgpt_message(message: dict, channel_id: str) -> None:
@@ -258,36 +342,12 @@ def handle_chatgpt_message(message: dict, channel_id: str) -> None:
         return
     text = remove_chatgpt_attribution(text)
     try:
-        value = parse_json_object(text)
-        if (set(value) != MESSAGE_FIELDS or value["operation"] != "message"
-                or value["sender"] != "conduit"
-                or not all(isinstance(value[field], str) for field in MESSAGE_FIELDS)
-                or not value["message_id"].strip() or not value["content_base64"]
-                or value["sender"] not in SENDERS
-                or SENDERS[value["sender"]].get("callback_type", "browser") != "browser"
-                or SENDERS[value["sender"]].get("browser_provider", "chatgpt") != "chatgpt"
-                or value["receiver"] not in SENDERS
-                or SENDERS[value["receiver"]].get("callback_type", "browser") != "browser"
-                or SENDERS[value["receiver"]].get("browser_provider", "chatgpt") != "claude"):
-            raise ValueError("invalid message")
-        try:
-            content = base64.b64decode(value["content_base64"], validate=True).decode(
-                "utf-8", errors="strict"
-            )
-        except (binascii.Error, ValueError) as exc:
-            raise ValueError("invalid message content") from exc
-        if not content:
-            raise ValueError("empty message content")
+        value, content = parse_browser_message(text, "chatgpt", "claude")
     except ValueError as exc:
-        logger.info("CHATGPT MESSAGE IGNORED: %s", exc)
+        logger.info("CHATGPT MESSAGE IGNORED message_id=%s reason=%s", safe_message_id(locals().get("value")), exc)
         return
     thread_ts = message.get("thread_ts") or message.get("ts")
-    result = (f"From ChatGPT (message_id: {value['message_id']}, Slack channel: "
-              f"{channel_id}, thread: {thread_ts}):\n{content}")
-    logger.info("CHATGPT MESSAGE message_id=%s receiver=%s thread_ts=%s",
-                value["message_id"], value["receiver"], thread_ts)
-    callback_result(SENDERS[value["receiver"]]["callback_url"], result,
-                    value["message_id"], "codex-jobs", "claude")
+    deliver_browser_message(value, content, "ChatGPT", channel_id, thread_ts, "codex-jobs")
 
 
 CLAUDE_FOOTER = " *使用して送信されました* Claude"
@@ -327,29 +387,13 @@ def handle_claude_message(message: dict, lookup) -> None:
             or not text.endswith(CLAUDE_FOOTER)):
         return
     try:
-        value = parse_json_object(text[:-len(CLAUDE_FOOTER)])
-        if (set(value) != MESSAGE_FIELDS or value["operation"] != "message"
-                or value["sender"] != "claude-kairos"
-                or not all(isinstance(value[field], str) for field in MESSAGE_FIELDS)
-                or not value["message_id"].strip() or not value["content_base64"]
-                or value["receiver"] != "conduit"
-                or value["receiver"] not in SENDERS
-                or SENDERS[value["receiver"]].get("callback_type", "browser") != "browser"
-                or SENDERS[value["receiver"]].get("browser_provider", "chatgpt") != "chatgpt"):
-            raise ValueError("invalid message")
-        content = base64.b64decode(value["content_base64"], validate=True).decode("utf-8")
-        if not content:
-            raise ValueError("empty message content")
-    except (ValueError, binascii.Error):
-        logger.info("CLAUDE MESSAGE IGNORED: invalid wire ts=%s", message["ts"])
+        value, content = parse_browser_message(text[:-len(CLAUDE_FOOTER)], "claude", "chatgpt")
+    except ValueError as exc:
+        logger.info("CLAUDE MESSAGE IGNORED message_id=%s ts=%s reason=%s",
+                    safe_message_id(locals().get("value")), message["ts"], exc)
         return
     thread_ts = original.get("thread_ts") or original["ts"]
-    result = (f"From Claude (message_id: {value['message_id']}, Slack channel: "
-              f"{CLAUDE['channel_id']}, thread: {thread_ts}):\n{content}")
-    logger.info("CLAUDE MESSAGE message_id=%s receiver=%s thread_ts=%s",
-                value["message_id"], value["receiver"], thread_ts)
-    callback_result(SENDERS[value["receiver"]]["callback_url"], result,
-                    value["message_id"], "codex-jobs")
+    deliver_browser_message(value, content, "Claude", CLAUDE["channel_id"], thread_ts, "codex-jobs")
 
 
 def validate_drive_inputs(inputs: object) -> None:
@@ -384,8 +428,10 @@ def validate_drive_inputs(inputs: object) -> None:
 
 def parse_job_object(job: dict) -> dict:
     job = job.copy()
-    if set(job) not in (JOB_FIELDS, JOB_FIELDS | {"drive_inputs"}):
+    if not JOB_FIELDS <= set(job) or set(job) - JOB_FIELDS - JOB_OPTIONAL_FIELDS:
         raise ValueError("invalid fields")
+    if "actor" in job and (not isinstance(job["actor"], str) or job["actor"] not in JOB_ACTORS):
+        raise ValueError("invalid actor")
     if "drive_inputs" in job:
         validate_drive_inputs(job["drive_inputs"])
     if not all(isinstance(job[field], str) for field in JOB_FIELDS):
@@ -413,6 +459,7 @@ def parse_job_object(job: dict) -> dict:
         raise ValueError(f"workspace does not exist: {workspace_path}")
     del job["instruction_base64"]
     job["instruction"] = instruction
+    job.setdefault("actor", "codex")
     return job
 
 
@@ -488,9 +535,11 @@ def load_drive_config(path: Path = CONFIG_PATH) -> dict[str, str]:
 
 
 def run_job(job: dict) -> tuple[int, str, str]:
-    codex = shutil.which("codex")
-    if not codex:
-        return 127, "", "codex executable not found"
+    actor = job.get("actor", "codex")
+    executable_name = "codex" if actor == "codex" else "claude"
+    executable = shutil.which(executable_name)
+    if not executable:
+        return 127, "", f"{executable_name} executable not found"
 
     output_path = ""
     job_tmp = ""
@@ -511,21 +560,17 @@ def run_job(job: dict) -> tuple[int, str, str]:
             instruction += "\n\nDrive input files (local paths):\n" + "\n".join(
                 f"{item['name']}: {path}" for item, path in zip(job["drive_inputs"], paths)
             )
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".txt") as output:
-            output_path = output.name
-        command = [
-            codex,
-            "exec",
-            "-C",
-            str(workspace_path),
-            "-s",
-            "workspace-write",
-            "-o",
-            output_path,
-            "-",
-        ]
+        if actor == "codex":
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".txt") as output:
+                output_path = output.name
+            command = [executable, "exec", "-C", str(workspace_path), "-s",
+                       "workspace-write", "-o", output_path, "-"]
+        else:
+            command = [executable, "--print", "--permission-mode", "acceptEdits",
+                       "--permission-prompts", "none", "--output-format", "text"]
         process = subprocess.Popen(
             command,
+            **({"cwd": str(workspace_path)} if actor == "claude-code" else {}),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -535,7 +580,7 @@ def run_job(job: dict) -> tuple[int, str, str]:
             errors="replace",
         )
         if process.stdin is None or process.stdout is None or process.stderr is None:
-            raise OSError("failed to open Codex process pipes")
+            raise OSError(f"failed to open {actor} process pipes")
 
         stderr_lines = []
 
@@ -545,7 +590,7 @@ def run_job(job: dict) -> tuple[int, str, str]:
                     stderr_lines.append(line)
                     logged_line = line.rstrip("\r\n")
                     if logged_line:
-                        logger.info("Codex stderr: %s", logged_line)
+                        logger.info("%s stderr: %s", "Codex" if actor == "codex" else "Claude Code", logged_line)
             finally:
                 process.stderr.close()
 
@@ -553,17 +598,21 @@ def run_job(job: dict) -> tuple[int, str, str]:
         stderr_thread.start()
         process.stdin.write(instruction)
         process.stdin.close()
+        stdout_lines = []
         for line in process.stdout:
+            stdout_lines.append(line)
             line = line.rstrip("\r\n")
             if line:
-                logger.info("Codex stdout: %s", line)
+                logger.info("%s stdout: %s", "Codex" if actor == "codex" else "Claude Code", line)
         exit_code = process.wait()
         stderr_thread.join()
         stderr = "".join(stderr_lines)
-        final_message = Path(output_path).read_text(encoding="utf-8", errors="replace")
+        final_message = (Path(output_path).read_text(encoding="utf-8", errors="replace")
+                         if actor == "codex" and exit_code == 0
+                         else "".join(stdout_lines).strip())
         return exit_code, final_message, stderr
     except OSError as exc:
-        logger.error("Codex execution error job_id=%s error=%s", job["job_id"], exc)
+        logger.error("%s execution error job_id=%s error=%s", actor, job["job_id"], exc)
         return 126, "", str(exc)
     finally:
         if output_path:
@@ -663,16 +712,17 @@ def handle_text(text: str, slack_reply=None, authorized_sender: str | None = Non
         if exit_code != 0:
             stderr_tail = "\n".join(stderr.splitlines()[-20:]) or "(no stderr)"
             logger.error(
-                "Codex execution error job_id=%s exit_code=%s stderr:\n%s",
-                job_id, exit_code, stderr_tail,
+                "%s execution error job_id=%s exit_code=%s stderr:\n%s",
+                job["actor"], job_id, exit_code, stderr_tail,
             )
         if exit_code == 0 and final_message:
             result = final_message
         else:
             if exit_code == 0:
-                exit_code, stderr = 1, stderr or "Codex produced no final message"
+                exit_code, stderr = 1, stderr or f"{job['actor']} produced no final message"
             result = (f"job_id: {job_id}; {stderr}" if exit_code == 125
-                      else error_message(job_id, exit_code, stderr))
+                      else error_message(job_id, job["actor"], exit_code,
+                                         final_message, stderr))
         deliver_result(job["sender"], result, job_id, job["workspace"], slack_reply)
     return None if SENDERS[job["sender"]].get("callback_type") == "slack" else result
 
@@ -747,7 +797,10 @@ def main() -> None:
         raise SystemExit(f"Missing required settings: {', '.join(missing)}")
 
     app = App(token=os.environ["SLACK_BOT_TOKEN"])
-    channel_id = os.environ["SLACK_CHANNEL_ID"]
+    legacy_channel = os.environ.get("SLACK_CHANNEL_ID")
+    if legacy_channel and legacy_channel != CHANNELS["codex"]:
+        raise SystemExit("SLACK_CHANNEL_ID conflicts with config.toml [slack.channels].codex")
+    channel_id = CHANNELS["codex"]
 
     @app.event("message")
     def receive(message, say):

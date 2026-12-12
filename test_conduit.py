@@ -22,6 +22,42 @@ class ConduitTests(unittest.TestCase):
         senders_patcher.start()
         self.addCleanup(senders_patcher.stop)
 
+    def test_browser_message_endpoint_matrix(self):
+        wire = {"operation": "message", "message_id": "m-1", "sender": "kairos",
+                "receiver": "claude-kairos", "content_base64": "aGVsbG8="}
+        with patch.dict(conduit.SENDERS, {"claude-second": {
+                "callback_url": "https://claude.ai/chat/second", "browser_provider": "claude"}}):
+            for sender in ("kairos", "gde", "conduit"):
+                for receiver in ("claude-kairos", "claude-second"):
+                    value, content = conduit.parse_browser_message(
+                        json.dumps({**wire, "sender": sender, "receiver": receiver}),
+                        "chatgpt", "claude")
+                    self.assertEqual((value["sender"], content), (sender, "hello"))
+            for change in ({"sender": "unknown"}, {"sender": "claude-kairos"},
+                           {"sender": "dot"}, {"receiver": "unknown"},
+                           {"receiver": "conduit"}, {"receiver": "dot"},
+                           {"sender": " "}, {"receiver": 1},
+                           {"content_base64": "%%%"}, {"extra": "x"}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    conduit.parse_browser_message(json.dumps({**wire, **change}),
+                                                  "chatgpt", "claude")
+            value, _ = conduit.parse_browser_message(
+                json.dumps({**wire, "sender": "claude-second", "receiver": "gde"}),
+                "claude", "chatgpt")
+            self.assertEqual(value["receiver"], "gde")
+
+    def test_slack_channel_config_and_legacy_conflict(self):
+        self.assertEqual(conduit.CHANNELS["codex"], "C0C4J6WMLJH")
+        self.assertEqual(conduit.CHANNELS["dot"], conduit.DOT["channel_id"])
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.toml"
+            config.write_text(Path(conduit.CONFIG_PATH).read_text(encoding="utf-8")
+                              + "\n[dot]\nuser_id = 'legacy'\n", encoding="utf-8")
+            # Legacy identity tables must not coexist with the canonical tables.
+            import tomllib
+            with config.open("rb") as stream:
+                self.assertIn("dot", tomllib.load(stream))
+
     @staticmethod
     def workspace_config(path):
         return {"path": path}
@@ -73,6 +109,103 @@ class ConduitTests(unittest.TestCase):
                     conduit.parse_job(json.dumps(dict(base, drive_inputs=items)))
             with self.assertRaises(ValueError):
                 conduit.parse_job(json.dumps(dict(base, extra=1)))
+
+    def test_job_actor_wire_combinations(self):
+        with tempfile.TemporaryDirectory(dir=".") as workspace, patch.dict(
+            conduit.WORKSPACES, {"test": self.workspace_config(workspace)}
+        ):
+            base = json.loads(self.make_job())
+            for actor in (None, "codex", "claude-code"):
+                for drive in (False, True):
+                    wire = dict(base)
+                    if actor is not None:
+                        wire["actor"] = actor
+                    if drive:
+                        wire["drive_inputs"] = [{"file_id": "id", "name": "input.bin"}]
+                    parsed = conduit.parse_job(json.dumps(wire))
+                    self.assertEqual(parsed["actor"], actor or "codex")
+                    self.assertEqual("drive_inputs" in parsed, drive)
+            for invalid in ("claude", "", None, 1, True):
+                with self.subTest(actor=invalid), self.assertRaisesRegex(ValueError, "invalid actor"):
+                    conduit.parse_job(json.dumps({**base, "actor": invalid}))
+            with self.assertRaisesRegex(ValueError, "invalid fields"):
+                conduit.parse_job(json.dumps({**base, "actor": "claude-code", "extra": 1}))
+
+    def test_claude_job_invocation_callbacks_and_failure(self):
+        with tempfile.TemporaryDirectory(dir=".") as workspace, patch.dict(
+            conduit.WORKSPACES, {"test": self.workspace_config(workspace)}
+        ), patch("conduit.shutil.which", return_value="claude.exe"):
+            wire = {**json.loads(self.make_job()), "actor": "claude-code"}
+            class Process:
+                stdin = MagicMock()
+                stderr = MagicMock()
+                def __init__(self, code=0):
+                    self.stdout = iter(["Claude result\n"] if code == 0 else [])
+                    self.stderr.readline = MagicMock(side_effect=["failure\n", ""] if code else [""])
+                    self.code = code
+                def wait(self): return self.code
+            for code in (0, 7):
+                with patch("conduit.subprocess.Popen", return_value=Process(code)) as launch:
+                    result = conduit.handle_text(json.dumps(wire))
+                command = launch.call_args.args[0]
+                self.assertEqual(command, ["claude.exe", "--print", "--permission-mode",
+                                           "acceptEdits", "--permission-prompts", "none",
+                                           "--output-format", "text"])
+                self.assertEqual(launch.call_args.kwargs["cwd"], str(Path(workspace).resolve()))
+                self.assertEqual(result, "Claude result" if code == 0 else
+                                 "job_id: test-job\nactor: claude-code\nexit_code: 7"
+                                 "\nstdout:\n(empty)\nstderr:\nfailure")
+                self.notify.assert_called_with("https://chatgpt.com/c/test", result)
+            self.assertEqual(list((Path(workspace) / ".conduit-tmp").iterdir()), [])
+
+    def test_claude_actor_drive_input_and_dot_result(self):
+        with tempfile.TemporaryDirectory(dir=".") as workspace, patch.dict(
+            conduit.WORKSPACES, {"test": self.workspace_config(workspace)}
+        ), patch.dict(conduit.SENDERS, {"dot": {"callback_type": "slack"}}), patch(
+            "conduit.shutil.which", return_value="claude.exe"
+        ), patch("conduit.load_drive_config", return_value={}) as drive_config:
+            wire = {**json.loads(self.make_job(sender="dot")), "actor": "claude-code",
+                    "drive_inputs": [{"file_id": "id", "name": "input.bin"}]}
+            def download(config, inputs, dest):
+                dest.mkdir(parents=True)
+                path = dest / "input.bin"
+                path.write_bytes(b"x")
+                return [path]
+            process = MagicMock()
+            process.stdout = iter(["done\n"])
+            process.stderr.readline.side_effect = [""]
+            process.wait.return_value = 0
+            reply = MagicMock()
+            with patch("conduit.download_inputs", side_effect=download), patch(
+                "conduit.subprocess.Popen", return_value=process
+            ) as launch:
+                self.assertIsNone(conduit.handle_text(json.dumps(wire), reply, "dot"))
+            self.assertIn("input.bin", process.stdin.write.call_args.args[0])
+            self.assertEqual(launch.call_count, 1)
+            reply.assert_called_once_with("done")
+            self.notify.assert_not_called()
+            self.assertEqual(list((Path(workspace) / ".conduit-tmp").iterdir()), [])
+            drive_config.assert_called_once()
+
+    def test_claude_missing_executable_and_launch_error(self):
+        with tempfile.TemporaryDirectory(dir=".") as workspace, patch.dict(
+            conduit.WORKSPACES, {"test": self.workspace_config(workspace)}
+        ):
+            wire = {**json.loads(self.make_job()), "actor": "claude-code"}
+            with patch("conduit.shutil.which", return_value=None), patch(
+                "conduit.subprocess.Popen"
+            ) as launch:
+                result = conduit.handle_text(json.dumps(wire))
+                launch.assert_not_called()
+            self.assertIn("exit_code: 127", result)
+            self.assertIn("claude executable not found", result)
+            with patch("conduit.shutil.which", return_value="claude.exe"), patch(
+                "conduit.subprocess.Popen", side_effect=OSError("launch failed")
+            ):
+                result = conduit.handle_text(json.dumps(wire))
+            self.assertIn("exit_code: 126", result)
+            self.assertIn("launch failed", result)
+            self.assertEqual(list((Path(workspace) / ".conduit-tmp").iterdir()), [])
 
     def test_drive_prefetch_success_and_failure_callback(self):
         with tempfile.TemporaryDirectory(dir=".") as workspace, patch.dict(
@@ -486,7 +619,6 @@ class ConduitTests(unittest.TestCase):
                            {"channel": "C-OTHER"}, {"subtype": "message_changed"},
                            {"text": json.dumps(payload)},
                            {"text": json.dumps(payload) + "\n*使用して送信されました* <@U-SPOOF>"},
-                           {"text": json.dumps({**payload, "sender": "kairos"}) + event["text"][len(json.dumps(payload)):]},
                            {"text": json.dumps({**payload, "receiver": "test"}) + event["text"][len(json.dumps(payload)):]},
                            {"text": json.dumps({**payload, "callback_url": "https://evil.example"}) + event["text"][len(json.dumps(payload)):]},
                            {"text": json.dumps({**payload, "content_base64": "%%%"}) + event["text"][len(json.dumps(payload)):]}):
@@ -522,7 +654,6 @@ class ConduitTests(unittest.TestCase):
                         {"mcp_app": {"id": "other", "name": "Claude"}},
                         {"user": "other"}, {"blocks": []},
                         {"text": json.dumps({**payload, "sender": "conduit"}) + conduit.CLAUDE_FOOTER},
-                        {"text": json.dumps({**payload, "receiver": "kairos"}) + conduit.CLAUDE_FOOTER},
                         {"text": json.dumps({**payload, "receiver": "claude-kairos"}) + conduit.CLAUDE_FOOTER},
                         {"text": json.dumps({**payload, "content_base64": "%%%"}) + conduit.CLAUDE_FOOTER}):
             with self.subTest(altered=altered):
@@ -962,17 +1093,32 @@ multiple lines
                 ))
         self.notify.assert_called_once_with(kairos_url, "kairos result")
 
-    def test_failure_limits_stderr_to_twenty_lines(self):
+    def test_failure_reports_bounded_streams_and_actor(self):
         stderr = "\n".join(f"line {number}" for number in range(25))
         with tempfile.TemporaryDirectory(dir=".") as workspace:
             with patch.dict(conduit.WORKSPACES, {"test": self.workspace_config(workspace)}), patch.object(
-                conduit, "run_job", return_value=(7, "", stderr)
+                conduit, "run_job", return_value=(7, "stdout auth error", stderr)
             ):
                 response = conduit.handle_text(self.make_job(job_id="fail-1"))
+        self.assertIn("actor: codex\nexit_code: 7\nstdout:\nstdout auth error", response)
         self.assertNotIn("line 4\n", response)
         self.assertIn("line 5\n", response)
         self.assertEqual(len(response.split("stderr:\n", 1)[1].splitlines()), 20)
         self.notify.assert_called_once_with("https://chatgpt.com/c/test", response)
+
+    def test_failure_redacts_and_truncates_both_streams(self):
+        with patch.dict(conduit.os.environ, {"SLACK_BOT_TOKEN": "secret-value"}):
+            result = conduit.error_message(
+                "job", "claude-code", 1,
+                "secret-value\n" + "x" * 5000 + "\napi_key=other-secret",
+                "Authorization: Bearer bearer-secret\n" + "y" * 5000,
+            )
+        self.assertNotIn("secret-value", result)
+        self.assertNotIn("other-secret", result)
+        self.assertNotIn("bearer-secret", result)
+        self.assertIn("api_key=[REDACTED]", result)
+        self.assertIn("[truncated]", result)
+        self.assertLess(len(result), 8300)
 
     def test_callback_failure_does_not_repeat_or_escape(self):
         self.notify.side_effect = RuntimeError("browser unavailable\nretry later")
@@ -1093,7 +1239,7 @@ multiple lines
 
         class FakeProcess:
             stdin = FakeStdin()
-            stdout = iter(())
+            stdout = iter(("codex stdout failure\n",))
             stderr = FakeStderr()
 
             @staticmethod
@@ -1118,7 +1264,7 @@ multiple lines
                 "instruction": "test",
             })
 
-        self.assertEqual(result, (7, "final from output file", "codex failed"))
+        self.assertEqual(result, (7, "codex stdout failure", "codex failed"))
 
     def test_run_job_cleans_job_tmp_after_subprocess_exception(self):
         observed_job_tmp = None

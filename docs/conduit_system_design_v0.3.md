@@ -336,3 +336,49 @@ Route 3 requires the event's actual Slack user to be configured dot user `U0C6B7
 - Fixture Job was submitted at `1796835553.524369`.
 - Upload Job at `1796835581.218339` returned `uploaded 1/1` at `1796835585.240729`, with a folder URL only. The individual uploaded file ID and its content were not independently checked.
 - The prior implementation report recorded 49 passing unit tests. Route 1 and dot Drive input E2E were not retested or verified on this date. Autonomous background wakeup was not verified.
+
+### Routing/config refactor (2026-12-12)
+
+The channel registry is `[slack.channels]` (`codex`, `dot`); identities are `[slack.identities.chatgpt]`, `[slack.identities.claude]`, and `[slack.identities.dot]`. Existing identity values and sender/workspace registrations are retained. `SLACK_CHANNEL_ID` is obsolete; a retained value must match the canonical codex channel or startup fails. Remove the old root identity tables during migration.
+
+For ChatGPT-to-Claude and Claude-to-ChatGPT messages, the authenticated Slack source establishes the provider. The five-field wire's sender and receiver are nonempty registered browser endpoints with the respective source and destination providers. The sender name is a logical return address, not an authenticated individual chat identity. Callbacks include that name and existing message ID, channel, and thread attribution. Dot retains its own Slack identity checks and ChatGPT-only browser destination. Job, Upload, and PING authority and wire remain as before; Claude messages cannot authorize Job or Upload.
+### Optional Job actor (2026-12-13)
+
+The exact Job field combinations are the required four fields
+`job_id`, `workspace`, `sender`, `instruction_base64`, optionally `actor`,
+optionally `drive_inputs`, or both. `actor` accepts exactly `codex` and
+`claude-code`; omission means `codex`. The existing four-field and
+`drive_inputs` five-field forms remain valid. Unknown fields and actor values
+fail validation. The Upload and browser message schemas are unchanged.
+
+The common lifecycle resolves workspace and sender, stages Drive inputs,
+creates the workspace-local job directory, launches the chosen executable,
+logs stdout and stderr, checks exit status, removes temporary files, and
+routes results by the registered sender. ChatGPT Job ingress and authorized
+dot Job ingress can select either actor. Claude.ai ingress is restricted to
+browser messages and cannot submit Jobs. PING is unchanged.
+
+Codex retains `codex exec -C <workspace> -s workspace-write -o <output> -`.
+Claude Code 2.1.280 was inspected locally: `claude --print
+--permission-mode acceptEdits --permission-prompts none --output-format text`
+runs from the selected workspace with instruction on stdin and final answer
+from stdout. `acceptEdits` allows edits; requests requiring interactive
+permission are denied by `none`. This does not provide Codex's
+`workspace-write` filesystem sandbox. No bypass permission flag is used.
+Authentication and CLI availability are external prerequisites; no install
+or login occurs in the worker. No new configuration key is needed.
+
+Claude Code E2E succeeded from ChatGPT after OAuth reauthentication. The first
+attempt failed authentication: stdout contained the error and stderr was empty.
+Abnormal subprocess callbacks now include actor, exit code, and bounded stdout
+and stderr with credential masking; successful callbacks still contain only the
+final answer. After restart, the authorized dot Claude Code Job
+`conduit-dot-claude-code-e2e-20261213-001` exited 0 and logged
+`DOT_CLAUDE_CODE_OK`. ChatGPT independently verified the Slack Job timestamp
+`1797104303.516379` and reply timestamp `1797104310.965309`. The staged Drive
+input Claude Code Job `conduit-claude-code-drive-e2e-20261213-001` exited 0;
+the callback completed and reported 143945 bytes and SHA-256
+`906537b22965f05412050783d989187fd9f33467386d7298dd792c36cc083572`,
+both matching expected values. Its temporary directory
+`.conduit-tmp/job-6nd8uk5f` was absent after completion. The live error
+callback remains untested.
