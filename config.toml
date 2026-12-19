@@ -11,11 +11,15 @@ path = "C:\\dev\\conduit"
 [workspaces.kairos]
 path = "C:\\dev\\kairos"
 
+[workspaces.prp]
+path = "C:\\dev\\prp"
+skip_git_repo_check = true
+
 [senders.conduit]
 callback_url = "https://chatgpt.com/c/6ac26caf-b63c-83ec-83d0-9f8d926c3df7"
 
 [senders.kairos]
-callback_url = "https://chatgpt.com/c/6acc0423-c640-83ee-b517-26404553e0a3"
+callback_url = "https://chatgpt.com/c/6b1fef6c-4d8c-83e8-a01e-5d1129ca50eb"
 
 [senders.dot]
 callback_type = "slack"
@@ -27,6 +31,9 @@ callback_url = "https://claude.ai/chat/f78f0eb1-6a62-41b9-8dc7-857ffa672965"
 
 [senders.gde]
 callback_url = "https://chatgpt.com/c/6a6bf49f-71d0-83ee-98f0-7e69dd40aa9e"
+
+[senders.prp]
+callback_url = "https://chatgpt.com/c/6a2c05ee-a83c-83e8-b86d-52a9be37dcfa"
 
 [slack.channels]
 codex = "C0C4J6WMLJH"

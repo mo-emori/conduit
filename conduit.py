@@ -26,7 +26,7 @@ from drive_store import upload_files, download_inputs
 CONFIG_PATH = Path(__file__).with_name("config.toml")
 
 
-def load_workspaces(path: Path = CONFIG_PATH) -> dict[str, dict[str, str]]:
+def load_workspaces(path: Path = CONFIG_PATH) -> dict[str, dict[str, str | bool]]:
     if not path.is_file():
         raise ValueError(f"config.toml not found: {path}")
     with path.open("rb") as config_file:
@@ -37,8 +37,10 @@ def load_workspaces(path: Path = CONFIG_PATH) -> dict[str, dict[str, str]]:
     for name, workspace in workspaces.items():
         if not isinstance(workspace, dict) or not workspace.get("path"):
             raise ValueError(f"config.toml: workspace '{name}' has no path")
-        if set(workspace) != {"path"}:
+        if set(workspace) - {"path", "skip_git_repo_check"}:
             raise ValueError(f"config.toml: workspace '{name}' has invalid fields")
+        if not isinstance(workspace.get("skip_git_repo_check", False), bool):
+            raise ValueError(f"config.toml: workspace '{name}' skip_git_repo_check must be a boolean")
     return workspaces
 
 
@@ -564,7 +566,10 @@ def run_job(job: dict) -> tuple[int, str, str]:
             with tempfile.NamedTemporaryFile(delete=False, suffix=".txt") as output:
                 output_path = output.name
             command = [executable, "exec", "-C", str(workspace_path), "-s",
-                       "workspace-write", "-o", output_path, "-"]
+                       "workspace-write", "-o", output_path]
+            if WORKSPACES[job["workspace"]].get("skip_git_repo_check", False):
+                command.append("--skip-git-repo-check")
+            command.append("-")
         else:
             command = [executable, "--print", "--permission-mode", "acceptEdits",
                        "--permission-prompts", "none", "--output-format", "text"]

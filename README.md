@@ -27,7 +27,9 @@ interactive approval are denied. This differs from Codex's `workspace-write`
 sandbox and is not an equivalent filesystem sandbox. CLI authentication and
 availability must be prepared independently; the worker does not install or
 sign in. Both CLIs share stdout/stderr logging, exit handling, cleanup, and
-the registered sender callback. No new `config.toml` key is required.
+the registered sender callback. Set `skip_git_repo_check = true` in a
+`[workspaces.<name>]` table to allow Codex jobs in that workspace outside Git;
+the strict boolean defaults to false and does not affect Claude Code.
 
 Abnormal subprocess callbacks include actor, exit code, and bounded stdout and
 stderr diagnostics. Known local Slack tokens and common credential assignments

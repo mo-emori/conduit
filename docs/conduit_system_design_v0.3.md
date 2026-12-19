@@ -359,6 +359,9 @@ dot Job ingress can select either actor. Claude.ai ingress is restricted to
 browser messages and cannot submit Jobs. PING is unchanged.
 
 Codex retains `codex exec -C <workspace> -s workspace-write -o <output> -`.
+Each workspace may set strict boolean `skip_git_repo_check = true` (default
+false), which adds `--skip-git-repo-check` before the stdin prompt marker for
+Codex only.
 Claude Code 2.1.280 was inspected locally: `claude --print
 --permission-mode acceptEdits --permission-prompts none --output-format text`
 runs from the selected workspace with instruction on stdin and final answer

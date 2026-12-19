@@ -302,6 +302,7 @@ class ConduitTests(unittest.TestCase):
         self.assertEqual(workspaces["kairos"]["path"], r"C:\dev\kairos")
         senders = conduit.load_senders()
         self.assertEqual(set(workspaces["conduit"]), {"path"})
+        self.assertIs(workspaces["prp"]["skip_git_repo_check"], True)
         self.assertEqual(set(senders["conduit"]), {"callback_url"})
         self.assertEqual(
             senders["conduit"]["callback_url"],
@@ -319,6 +320,19 @@ class ConduitTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "config.toml not found"):
                 conduit.load_workspaces(directory / "missing.toml")
             config_file = directory / "config.toml"
+            for value, expected in (("true", True), ("false", False)):
+                config_file.write_text(
+                    f"[workspaces.test]\npath = 'path'\nskip_git_repo_check = {value}\n",
+                    encoding="utf-8",
+                )
+                self.assertIs(conduit.load_workspaces(config_file)["test"]["skip_git_repo_check"], expected)
+            config_file.write_text("[workspaces.test]\npath = 'path'\n", encoding="utf-8")
+            self.assertNotIn("skip_git_repo_check", conduit.load_workspaces(config_file)["test"])
+            config_file.write_text(
+                "[workspaces.test]\npath = 'path'\nskip_git_repo_check = 'true'\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "skip_git_repo_check must be a boolean"):
+                conduit.load_workspaces(config_file)
             config_file.write_text("[workspaces.test]\ncallback_url = 'url'\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "has no path"):
                 conduit.load_workspaces(config_file)
@@ -1293,6 +1307,32 @@ multiple lines
         self.assertFalse(observed_job_tmp.exists())
         self.assertTrue(temporary_paths)
         self.assertTrue(all(not path.exists() for path in temporary_paths))
+
+    def test_skip_git_repo_check_only_changes_opted_in_codex_command(self):
+        for actor in ("codex", "claude-code"):
+            for setting in (None, False, True):
+                with self.subTest(actor=actor, setting=setting), tempfile.TemporaryDirectory(dir=".") as workspace:
+                    config = {"path": workspace}
+                    if setting is not None:
+                        config["skip_git_repo_check"] = setting
+                    commands = []
+
+                    def capture(command, **kwargs):
+                        commands.append(command)
+                        raise RuntimeError("captured command")
+
+                    with patch.dict(conduit.WORKSPACES, {"test": config}), patch(
+                        "conduit.shutil.which", return_value="cli"
+                    ), patch("conduit.subprocess.Popen", side_effect=capture):
+                        with self.assertRaisesRegex(RuntimeError, "captured command"):
+                            conduit.run_job({"workspace": "test", "instruction": "test", "actor": actor})
+                    command = commands[0]
+                    self.assertEqual("--skip-git-repo-check" in command, actor == "codex" and setting is True)
+                    if actor == "codex":
+                        self.assertEqual(command[-1], "-")
+                        self.assertEqual(command[1], "exec")
+                    else:
+                        self.assertEqual(command[1:3], ["--print", "--permission-mode"])
 
 
 if __name__ == "__main__":
