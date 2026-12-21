@@ -63,7 +63,8 @@ def _notify(target_url, message, provider, remaining_ms, deadline, log_stage):
             raise RuntimeError(f"target chat count: {len(pages)}")
         page = pages[0]
         page.set_default_timeout(ACTION_TIMEOUT_MS)
-        page.bring_to_front(timeout=remaining_ms())
+        remaining_ms()  # Bring-to-front has no timeout argument; check the deadline first.
+        page.bring_to_front()
         log_stage("target")
 
         if provider == "chatgpt":
@@ -74,9 +75,30 @@ def _notify(target_url, message, provider, remaining_ms, deadline, log_stage):
                 page.wait_for_timeout(min(500, remaining_ms()))
         log_stage("ready")
 
-        composer = _visible(page, ("[contenteditable='true'].tiptap[role='textbox']",)) if provider == "claude" else _visible(page, COMPOSER_SELECTORS)
-        if composer is None:
-            raise RuntimeError("composer not found")
+        if provider == "claude":
+            composer = _visible(page, ("[contenteditable='true'].tiptap[role='textbox']",))
+            if composer is None:
+                raise RuntimeError("composer not found")
+        else:
+            wait_started = time.monotonic()
+            composer_deadline = min(deadline, wait_started + 5)
+            while True:
+                selector = COMPOSER_SELECTORS[0]
+                candidates = page.locator(selector)
+                count = candidates.count()
+                visible = [candidates.nth(i) for i in range(count) if candidates.nth(i).is_visible()]
+                if len(visible) > 1:
+                    raise RuntimeError(f"multiple visible elements: {selector}")
+                editable = [item for item in visible if item.is_editable()]
+                if editable:
+                    composer = editable[0]
+                    break
+                if time.monotonic() >= composer_deadline:
+                    state = page.evaluate("document.readyState")
+                    raise RuntimeError(f"composer not found candidates={count} visible={len(visible)} editable={len(editable)} readyState={state} elapsed_ms={int((time.monotonic() - wait_started) * 1000)}")
+                page.wait_for_timeout(min(250, remaining_ms(), max(1, int((composer_deadline - time.monotonic()) * 1000))))
+            if _visible(page, STOP_BUTTON_SELECTORS) is not None:
+                raise RuntimeError("ChatGPT no longer ready")
         log_stage("composer")
         if (composer.inner_text() or "").strip():
             raise RuntimeError("composer is not empty")
