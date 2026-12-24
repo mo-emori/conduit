@@ -22,6 +22,21 @@ class ConduitTests(unittest.TestCase):
         senders_patcher.start()
         self.addCleanup(senders_patcher.stop)
 
+    def test_callback_job_context_on_error(self):
+        previous = conduit.CALLBACK_JOB_ID.get()
+        seen = []
+
+        def fail(url, message):
+            seen.append(conduit.CALLBACK_JOB_ID.get())
+            raise RuntimeError("composer is not empty")
+
+        self.notify.side_effect = fail
+        with self.assertLogs(conduit.logger, level="ERROR") as logs:
+            conduit.callback_result("https://example.test", "private", "job-42", "test")
+        self.assertEqual(seen, ["job-42"])
+        self.assertEqual(conduit.CALLBACK_JOB_ID.get(), previous)
+        self.assertEqual(logs.records[0].getMessage(), "CALLBACK ERROR job_id=job-42 error=composer is not empty")
+
     def test_browser_message_endpoint_matrix(self):
         wire = {"operation": "message", "message_id": "m-1", "sender": "kairos",
                 "receiver": "claude-kairos", "content_base64": "aGVsbG8="}

@@ -19,7 +19,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
-from callback import notify_chatgpt
+from callback import CALLBACK_JOB_ID, CALLBACK_SOURCE_SHA256, GUARD_VERSION, notify_chatgpt
 from drive_store import upload_files, download_inputs
 
 
@@ -213,6 +213,7 @@ def callback_result(
     logger.info(
         "CALLBACK START job_id=%s workspace=%s", job_id, workspace
     )
+    token = CALLBACK_JOB_ID.set(job_id)
     try:
         if browser_provider == "chatgpt":
             notify_chatgpt(target_url, message)
@@ -225,6 +226,8 @@ def callback_result(
         )
     else:
         logger.info("CALLBACK END job_id=%s", job_id)
+    finally:
+        CALLBACK_JOB_ID.reset(token)
 
 
 def deliver_result(sender: str, message: str, job_id: str, workspace: str,
@@ -816,6 +819,8 @@ def receive_message(message: dict, say, channel_id: str, claude_lookup=None) -> 
 
 def main() -> None:
     setup_logging()
+    logger.info("STARTUP pid=%d callback_version=%s callback_source_sha256=%s",
+                os.getpid(), GUARD_VERSION, CALLBACK_SOURCE_SHA256)
     load_dotenv()
     missing = [key for key in ENV_KEYS if not os.environ.get(key)]
     if missing:
