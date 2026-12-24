@@ -110,6 +110,45 @@ class ConduitTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 conduit.parse_job(json.dumps(dict(base, extra=1)))
 
+    def test_codex_job_tokens(self):
+        with patch.dict(conduit.WORKSPACES, {"test": self.workspace_config(".")}):
+            base = json.loads(self.make_job())
+            invalid = (None, True, 1, [], {}, "", " x", "x ", "x\n", "--help", "_x",
+                       "x=y", 'x"hack', "x#comment", "x\nkey=true", "x/other", "x\u00e9")
+            for field, limit, extra in (("model", 128, [".x"]), ("reasoning_effort", 32, ["X", "xY", "1x", "x.y"])):
+                for value in ("a", "a" * limit):
+                    self.assertEqual(conduit.parse_job_object({**base, field: value})[field], value)
+                for value in [*invalid, *extra, "a" * (limit + 1)]:
+                    with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
+                        conduit.parse_job_object({**base, field: value})
+                with self.assertRaisesRegex(ValueError, field):
+                    conduit.parse_job_object({**base, "actor": "claude-code", field: "future"})
+
+    def test_codex_job_override_argv(self):
+        model = {"model": "9Future.v2_alpha-1"}
+        effort = {"reasoning_effort": "future_2-max"}
+        model_args = ["--model", model["model"]]
+        effort_args = ["-c", "model_reasoning_effort=future_2-max"]
+        combined = {**model, **effort, "actor": "codex",
+                    "drive_inputs": [{"file_id": "id", "name": "input.bin"}]}
+        for fields, expected in (({}, []), (model, model_args), (effort, effort_args),
+                                 (combined, model_args + effort_args)):
+            with self.subTest(fields=fields), tempfile.TemporaryDirectory(dir=".") as workspace:
+                config = dict(path=workspace, codex_profile="blender", skip_git_repo_check=True)
+                with patch.dict(conduit.WORKSPACES, {"test": config}), patch(
+                    "conduit.shutil.which", return_value="cli"
+                ), patch("conduit.load_drive_config"), patch(
+                    "conduit.download_inputs", return_value=["input.bin"]
+                ) as download, patch("conduit.subprocess.Popen", side_effect=RuntimeError("captured")) as launch:
+                    job = conduit.parse_job_object({**json.loads(self.make_job()), **fields})
+                    with self.assertRaisesRegex(RuntimeError, "captured"):
+                        conduit.run_job(job)
+                    self.assertEqual(download.call_count, int("drive_inputs" in fields))
+                    command = launch.call_args.args[0]
+                    self.assertEqual(command, ["cli", "exec", "-C", str(Path(workspace).resolve()),
+                                               "-s", "workspace-write", "-o", command[7], "--profile",
+                                               "blender", "--skip-git-repo-check", *expected, "-"])
+
     def test_job_actor_wire_combinations(self):
         with tempfile.TemporaryDirectory(dir=".") as workspace, patch.dict(
             conduit.WORKSPACES, {"test": self.workspace_config(workspace)}

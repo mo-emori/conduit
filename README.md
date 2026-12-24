@@ -2,8 +2,9 @@
 
 ## Job execution actor
 
-Job JSON has exactly `job_id`, `workspace`, `sender`, and `instruction_base64`,
-plus either or both optional fields `actor` and `drive_inputs`. `actor` is
+Job JSON requires `job_id`, `workspace`, `sender`, and `instruction_base64`,
+with optional `actor` and `drive_inputs`. Codex also accepts two independent
+optional fields, `model` and `reasoning_effort`. `actor` is
 `"codex"` or `"claude-code"`; omission selects Codex. For example:
 
 ```json
@@ -17,6 +18,31 @@ before either CLI starts. Upload remains a separate exact five-field operation.
 The `workspace` and `sender` registries and Slack identity checks do not depend
 on actor: ChatGPT and authorized dot can select either CLI through their
 existing Job routes. Claude.ai messages have no Job permission.
+
+For example, these Jobs request a model alone and both options respectively.
+The identifiers are illustrative.
+
+```json
+{"job_id":"example-2","workspace":"conduit","sender":"conduit","instruction_base64":"SGVsbG8=","model":"future-2.1"}
+```
+
+```json
+{"job_id":"example-3","workspace":"conduit","sender":"conduit","instruction_base64":"SGVsbG8=","actor":"codex","model":"future-2.1","reasoning_effort":"high"}
+```
+
+Either field may be omitted, including when using Drive inputs or a workspace
+profile. Claude Code rejects either field. Values must be ASCII strings
+matching the entire pattern, with no padding or nulls.
+
+| Field | Pattern | Codex arguments |
+| --- | --- | --- |
+| `model` | `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` | `--model VALUE` |
+| `reasoning_effort` | `[a-z][a-z0-9_-]{0,31}` | `-c model_reasoning_effort=VALUE` |
+
+Conduit passes only supplied options. The installed CLI determines availability
+and compatibility. Deprecated options or identifiers may warn, change behavior
+or fail after upgrades. Check CLI diagnostics before relying on a combination.
+Conduit adds no defaults and never retries with a fallback.
 
 Codex runs as before with `codex exec -C <workspace> -s workspace-write -o
 <temporary-output> -`. Claude Code uses the installed `claude` executable with

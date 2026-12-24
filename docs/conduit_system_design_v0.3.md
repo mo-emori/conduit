@@ -342,9 +342,29 @@ Route 3 requires the event's actual Slack user to be configured dot user `U0C6B7
 The channel registry is `[slack.channels]` (`codex`, `dot`); identities are `[slack.identities.chatgpt]`, `[slack.identities.claude]`, and `[slack.identities.dot]`. Existing identity values and sender/workspace registrations are retained. `SLACK_CHANNEL_ID` is obsolete; a retained value must match the canonical codex channel or startup fails. Remove the old root identity tables during migration.
 
 For ChatGPT-to-Claude and Claude-to-ChatGPT messages, the authenticated Slack source establishes the provider. The five-field wire's sender and receiver are nonempty registered browser endpoints with the respective source and destination providers. The sender name is a logical return address, not an authenticated individual chat identity. Callbacks include that name and existing message ID, channel, and thread attribution. Dot retains its own Slack identity checks and ChatGPT-only browser destination. Job, Upload, and PING authority and wire remain as before; Claude messages cannot authorize Job or Upload.
+### Codex Job overrides (2026-12-25)
+
+Jobs retain the four required fields and optional actor and Drive inputs.
+Only implicit or explicit Codex Jobs may independently include `model` and
+`reasoning_effort`. For example, adding `{"reasoning_effort":"high"}` to
+the top-level fields leaves model selection to Codex. Adding
+`{"model":"future-2.1","reasoning_effort":"high"}` requests both.
+
+Full-match ASCII strings against `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` for
+model and `[a-z][a-z0-9_-]{0,31}` for effort. Reject nulls, other types,
+padding and invalid tokens before staging inputs. Append only supplied
+argument pairs to the existing argv before stdin marker `-`, in order
+`--model VALUE` then `-c model_reasoning_effort=VALUE`. The key is fixed.
+
+No allowlist or model cache is consulted. The installed CLI handles
+availability, deprecated identifiers or flags, and model/effort compatibility.
+Syntax acceptance cannot guarantee effective settings or CLI success.
+Preserve normal CLI error handling without fallback or injected defaults.
+Workspace profiles, sender authorization, Upload and message contracts stay unchanged.
+
 ### Optional Job actor (2026-12-13)
 
-The exact Job field combinations are the required four fields
+Before the Codex overrides below, Jobs required four fields
 `job_id`, `workspace`, `sender`, `instruction_base64`, optionally `actor`,
 optionally `drive_inputs`, or both. `actor` accepts exactly `codex` and
 `claude-code`; omission means `codex`. The existing four-field and

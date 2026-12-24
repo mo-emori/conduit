@@ -107,7 +107,11 @@ with CONFIG_PATH.open("rb") as _config_file:
 PING = "LOCAL-AGENT PING"
 PONG = "LOCAL-AGENT PONG — Worker ready"
 JOB_FIELDS = {"job_id", "workspace", "sender", "instruction_base64"}
-JOB_OPTIONAL_FIELDS = {"actor", "drive_inputs"}
+CODEX_JOB_TOKENS = {
+    "model": r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}",
+    "reasoning_effort": r"[a-z][a-z0-9_-]{0,31}",
+}
+JOB_OPTIONAL_FIELDS = {"actor", "drive_inputs", *CODEX_JOB_TOKENS}
 JOB_ACTORS = {"codex", "claude-code"}
 UPLOAD_FIELDS = {"operation", "job_id", "workspace", "sender", "paths"}
 MESSAGE_FIELDS = {"operation", "message_id", "sender", "receiver", "content_base64"}
@@ -439,6 +443,11 @@ def parse_job_object(job: dict) -> dict:
         raise ValueError("invalid fields")
     if "actor" in job and (not isinstance(job["actor"], str) or job["actor"] not in JOB_ACTORS):
         raise ValueError("invalid actor")
+    for field, pattern in CODEX_JOB_TOKENS.items():
+        if field in job:
+            value = job[field]
+            if job.get("actor") == "claude-code" or not isinstance(value, str) or not re.fullmatch(pattern, value):
+                raise ValueError(f"invalid {field}")
     if "drive_inputs" in job:
         validate_drive_inputs(job["drive_inputs"])
     if not all(isinstance(job[field], str) for field in JOB_FIELDS):
@@ -577,6 +586,10 @@ def run_job(job: dict) -> tuple[int, str, str]:
                 command.extend(["--profile", workspace["codex_profile"]])
             if workspace.get("skip_git_repo_check", False):
                 command.append("--skip-git-repo-check")
+            if "model" in job:
+                command.extend(["--model", job["model"]])
+            if "reasoning_effort" in job:
+                command.extend(["-c", "model_reasoning_effort=" + job["reasoning_effort"]])
             command.append("-")
         else:
             command = [executable, "--print", "--permission-mode", "acceptEdits",
