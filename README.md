@@ -35,7 +35,8 @@ Optional workspace key `codex_profile = "blender"` adds `--profile blender`
 to Codex exec only. Names use ASCII letters, digits, underscores and hyphens
 and cannot start with a hyphen. Slack jobs cannot select a profile.
 
-The character3d workspace keeps the default Git check. Its worker account
+The character3d workspace sets both `codex_profile = "blender"` and
+`skip_git_repo_check = true`. Its worker account
 needs the existing Blender server in the base config and this separate
 `%USERPROFILE%\.codex\blender.config.toml` file:
 

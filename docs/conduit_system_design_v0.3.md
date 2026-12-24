@@ -361,7 +361,12 @@ browser messages and cannot submit Jobs. PING is unchanged.
 Codex retains `codex exec -C <workspace> -s workspace-write -o <output> -`.
 Each workspace may set strict boolean `skip_git_repo_check = true` (default
 false), which adds `--skip-git-repo-check` before the stdin prompt marker for
-Codex only.
+Codex only. An optional workspace `codex_profile` adds `--profile <name>`
+before the Git flag or stdin marker. Only character3d selects `blender`
+and it also skips the Git check. prp skips only the Git check. Slack
+cannot supply a profile. See the [README](../README.md) for the six
+disabled Blender tools and the prohibition on paid services.
+
 Claude Code 2.1.280 was inspected locally: `claude --print
 --permission-mode acceptEdits --permission-prompts none --output-format text`
 runs from the selected workspace with instruction on stdin and final answer
