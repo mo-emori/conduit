@@ -31,6 +31,25 @@ the registered sender callback. Set `skip_git_repo_check = true` in a
 `[workspaces.<name>]` table to allow Codex jobs in that workspace outside Git;
 the strict boolean defaults to false and does not affect Claude Code.
 
+Optional workspace key `codex_profile = "blender"` adds `--profile blender`
+to Codex exec only. Names use ASCII letters, digits, underscores and hyphens
+and cannot start with a hyphen. Slack jobs cannot select a profile.
+
+The character3d workspace keeps the default Git check. Its worker account
+needs the existing Blender server in the base config and this separate
+`%USERPROFILE%\.codex\blender.config.toml` file:
+
+```toml
+[mcp_servers.blender]
+default_tools_approval_mode = "approve"
+disabled_tools = ["generate_3d", "generate_gaussian_world", "generate_image", "generate_video", "render_cloud", "rig_model"]
+```
+
+Blender Python runs with the Blender process's privileges, outside the
+Codex workspace sandbox. Never use paid services, including indirectly
+through Python. The disabled tool list cannot enforce that restriction
+against arbitrary Python code.
+
 Abnormal subprocess callbacks include actor, exit code, and bounded stdout and
 stderr diagnostics. Known local Slack tokens and common credential assignments
 are masked. Successful callbacks contain the CLI's final answer only.

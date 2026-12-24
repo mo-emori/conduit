@@ -1308,13 +1308,25 @@ multiple lines
         self.assertTrue(temporary_paths)
         self.assertTrue(all(not path.exists() for path in temporary_paths))
 
-    def test_skip_git_repo_check_only_changes_opted_in_codex_command(self):
+    def test_workspace_codex_profile(self):
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            path = Path(directory) / "config.toml"
+            prefix = "[workspaces.test]\npath = '.'\ncodex_profile = "
+            path.write_text(prefix + "'blend_3-d'", encoding="utf-8")
+            self.assertEqual(conduit.load_workspaces(path)["test"]["codex_profile"], "blend_3-d")
+            for value in ("true", "42", "[]", "''", "' '", "'a b'", "'../x'", "'a\\b'", "'--help'"):
+                path.write_text(prefix + value, encoding="utf-8")
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "codex_profile"):
+                    conduit.load_workspaces(path)
+
+    def test_workspace_flags_only_change_opted_in_codex_command(self):
         for actor in ("codex", "claude-code"):
             for setting in (None, False, True):
                 with self.subTest(actor=actor, setting=setting), tempfile.TemporaryDirectory(dir=".") as workspace:
                     config = {"path": workspace}
                     if setting is not None:
                         config["skip_git_repo_check"] = setting
+                        config["codex_profile"] = "blender"
                     commands = []
 
                     def capture(command, **kwargs):
@@ -1327,6 +1339,12 @@ multiple lines
                         with self.assertRaisesRegex(RuntimeError, "captured command"):
                             conduit.run_job({"workspace": "test", "instruction": "test", "actor": actor})
                     command = commands[0]
+                    if actor == "codex" and setting is not None:
+                        self.assertEqual(command[8:10], ["--profile", "blender"])
+                    else:
+                        self.assertNotIn("--profile", command)
+                    if actor == "codex":
+                        self.assertEqual(command[4:7], ["-s", "workspace-write", "-o"])
                     self.assertEqual("--skip-git-repo-check" in command, actor == "codex" and setting is True)
                     if actor == "codex":
                         self.assertEqual(command[-1], "-")

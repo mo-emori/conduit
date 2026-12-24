@@ -11,6 +11,11 @@ path = "C:\\dev\\conduit"
 [workspaces.kairos]
 path = "C:\\dev\\kairos"
 
+[workspaces.character3d]
+path = 'C:\dev\character3d'
+codex_profile = "blender"
+skip_git_repo_check = true
+
 [workspaces.prp]
 path = "C:\\dev\\prp"
 skip_git_repo_check = true
@@ -34,6 +39,9 @@ callback_url = "https://chatgpt.com/c/6a6bf49f-71d0-83ee-98f0-7e69dd40aa9e"
 
 [senders.prp]
 callback_url = "https://chatgpt.com/c/6a2c05ee-a83c-83e8-b86d-52a9be37dcfa"
+
+[senders.game-dev]
+callback_url = "https://chatgpt.com/c/6b2be358-dca0-83ec-8cbc-44b5dd7a2198"
 
 [slack.channels]
 codex = "C0C4J6WMLJH"

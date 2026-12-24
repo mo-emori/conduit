@@ -37,8 +37,13 @@ def load_workspaces(path: Path = CONFIG_PATH) -> dict[str, dict[str, str | bool]
     for name, workspace in workspaces.items():
         if not isinstance(workspace, dict) or not workspace.get("path"):
             raise ValueError(f"config.toml: workspace '{name}' has no path")
-        if set(workspace) - {"path", "skip_git_repo_check"}:
+        if set(workspace) - {"path", "skip_git_repo_check", "codex_profile"}:
             raise ValueError(f"config.toml: workspace '{name}' has invalid fields")
+        profile = workspace.get("codex_profile")
+        if profile is not None and (
+            not isinstance(profile, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", profile)
+        ):
+            raise ValueError(f"config.toml: workspace '{name}' has invalid codex_profile")
         if not isinstance(workspace.get("skip_git_repo_check", False), bool):
             raise ValueError(f"config.toml: workspace '{name}' skip_git_repo_check must be a boolean")
     return workspaces
@@ -567,7 +572,10 @@ def run_job(job: dict) -> tuple[int, str, str]:
                 output_path = output.name
             command = [executable, "exec", "-C", str(workspace_path), "-s",
                        "workspace-write", "-o", output_path]
-            if WORKSPACES[job["workspace"]].get("skip_git_repo_check", False):
+            workspace = WORKSPACES[job["workspace"]]
+            if "codex_profile" in workspace:
+                command.extend(["--profile", workspace["codex_profile"]])
+            if workspace.get("skip_git_repo_check", False):
                 command.append("--skip-git-repo-check")
             command.append("-")
         else:
