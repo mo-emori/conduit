@@ -7,6 +7,20 @@ from typing import Callable
 SCOPES = ["https://www.googleapis.com/auth/drive"]
 
 
+_REAUTHORIZE = "Google Drive credentials unavailable or rejected. Run auth.py, then retry."
+_RETRY = "Google Drive authorization or service unavailable. Please retry later."
+
+
+def _refresh_message(exc):
+    # Google supplies the OAuth response alongside the human-readable error.
+    response = next((arg for arg in exc.args if isinstance(arg, dict)), {})
+    if not exc.retryable and response.get("error") in (
+        "invalid_grant", "invalid_client", "unauthorized_client", "access_denied"
+    ):
+        return _REAUTHORIZE
+    return _RETRY
+
+
 def _media_file_upload(path: Path):
     from googleapiclient.http import MediaFileUpload
 
@@ -16,24 +30,36 @@ def _media_file_upload(path: Path):
 def build_drive_service(config: dict[str, str]):
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
-    from google_auth_oauthlib.flow import InstalledAppFlow
+    from google.auth.exceptions import RefreshError
     from googleapiclient.discovery import build
 
-    token_path = Path(config["token_file"])
-    credentials = None
-    if token_path.is_file():
+    try:
+        token_path = Path(config["token_file"])
         credentials = Credentials.from_authorized_user_file(str(token_path), SCOPES)
-    if not credentials or not credentials.valid:
-        if credentials and credentials.expired and credentials.refresh_token:
+    except (KeyError, ValueError, TypeError, AttributeError, OSError):
+        raise RuntimeError(_REAUTHORIZE) from None
+
+    valid = credentials.valid
+    if valid:
+        if not isinstance(credentials.token, str) or not credentials.token.strip():
+            raise RuntimeError(_REAUTHORIZE)
+    elif not credentials.expired or not all(
+        isinstance(value, str) and value.strip()
+        for value in (credentials.refresh_token, credentials.client_id, credentials.client_secret)
+    ):
+        raise RuntimeError(_REAUTHORIZE)
+
+    try:
+        if not valid:
             credentials.refresh(Request())
-        else:
-            flow = InstalledAppFlow.from_client_secrets_file(
-                config["credentials_file"], SCOPES
-            )
-            credentials = flow.run_local_server(port=0)
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        token_path.write_text(credentials.to_json(), encoding="utf-8")
-    return build("drive", "v3", credentials=credentials)
+            if not credentials.valid:
+                raise RuntimeError(_RETRY)
+            token_path.write_text(credentials.to_json(), encoding="utf-8")
+        return build("drive", "v3", credentials=credentials)
+    except RefreshError as exc:
+        raise RuntimeError(_refresh_message(exc)) from None
+    except Exception:
+        raise RuntimeError(_RETRY) from None
 
 
 def _query_name(value: str) -> str:
