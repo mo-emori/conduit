@@ -34,6 +34,11 @@ callback_type = "browser"
 browser_provider = "claude"
 callback_url = "https://claude.ai/chat/f78f0eb1-6a62-41b9-8dc7-857ffa672965"
 
+[senders.claude-character3d]
+callback_type = "browser"
+browser_provider = "claude"
+callback_url = "https://claude.ai/chat/a9bce69b-9c2c-3a09-94af-2899807a1f92"
+
 [senders.gde]
 callback_url = "https://chatgpt.com/c/6a6bf49f-71d0-83ee-98f0-7e69dd40aa9e"
 
@@ -41,7 +46,7 @@ callback_url = "https://chatgpt.com/c/6a6bf49f-71d0-83ee-98f0-7e69dd40aa9e"
 callback_url = "https://chatgpt.com/c/6a2c05ee-a83c-83e8-b86d-52a9be37dcfa"
 
 [senders.game-dev]
-callback_url = "https://chatgpt.com/c/6b2be358-dca0-83ec-8cbc-44b5dd7a2198"
+callback_url = "https://chatgpt.com/c/6b339222-c3ac-83ec-b66a-fab6f528094f"
 
 [slack.channels]
 codex = "C0C4J6WMLJH"

@@ -1,5 +1,7 @@
 """Browser callbacks via an existing Chrome CDP session."""
 
+import asyncio
+import json
 import hashlib
 from contextvars import ContextVar
 from pathlib import Path
@@ -87,10 +89,168 @@ _CHATGPT_EMPTY = """(editor, {selector, focused}) => {
 }"""
 
 
-def _visible(page, selectors):
+
+# Keep the original document, editor and form by reference, without marking the DOM.
+_SCREEN = """({url, selector, stop, buttons}) => {
+    const doc = document;
+    let editor, form, sendButton, bounds;
+    const visible = css => [...doc.querySelectorAll(css)].filter(el =>
+        [...el.getClientRects()].some(r => r.width && r.height) &&
+        getComputedStyle(el).visibility === 'visible');
+    return phase => {
+        if (window !== top || document !== doc || location.href !== url)
+            throw Error('target changed');
+        const stops = visible(stop);
+        if (stops.length > 1) throw Error('multiple stop buttons');
+        if (phase === 'busy') return stops.length === 1;
+        if (stops.length) throw Error('ChatGPT no longer ready');
+        const matches = visible(selector);
+        if (matches.length > 1) throw Error('multiple visible editors');
+        const el = matches[0];
+        const editable = el?.isContentEditable && !el.matches('[aria-readonly="true"]') &&
+            !el.closest('[aria-disabled="true"],[inert]');
+        if (phase === 'discover' && !editable) return false;
+        if (!editable) throw Error('editor unavailable');
+        if (!editor && phase === 'discover') {
+            editor = el;
+            form = el.closest('form');
+        }
+        if (editor !== el || !form || form !== el.closest('form'))
+            throw Error('composer changed');
+        if (phase === 'discover') return true;
+        if (phase === 'focus') {
+            editor.focus();
+            return doc.activeElement === editor && doc.hasFocus();
+        }
+        if (phase === 'pre_insert' && !doc.hasFocus()) return 'active_element';
+        if (phase === 'send' || phase === 'click') {
+            const candidates = [...new Set(buttons.flatMap(visible))];
+            const button = candidates[0];
+            if (candidates.length !== 1 || button.form !== form || button.matches(':disabled') ||
+                button.closest('[aria-disabled="true"],[inert]')) return false;
+            const {x, y, width, height} = button.getBoundingClientRect();
+            if (!width || !height || !button.contains(doc.elementFromPoint(
+                    x + width / 2, y + height / 2))) return false;
+            const rect = [x, y, width, height];
+            if (phase === 'send') {
+                sendButton = button;
+                bounds = rect;
+                return true;
+            }
+            if (button !== sendButton || !rect.every((v, i) => v === bounds[i])) return false;
+            sendButton = null;
+            button.click();
+            return true;
+        }
+        return (""" + _CHATGPT_EMPTY + """)(editor, {selector, focused: phase === 'pre_insert'});
+    };
+}"""
+
+
+def _bounded_calls(page, budget, identity):
+    def bounded(name, operation, *args):
+        start = time.monotonic()
+        fmt = "CALLBACK OP job_id=%s %s op=%s event=%s elapsed_ms=%d"
+        fields = (CALLBACK_JOB_ID.get(), identity, name)
+        logger.info(fmt, *fields, "begin", 0)
+        event = "error"
+        try:
+            seconds = budget() / 1000
+            result = page._sync(asyncio.wait_for(operation(*args), seconds))
+            budget()
+            event = "end"
+            return result
+        finally:
+            logger.info(fmt, *fields, event, int((time.monotonic() - start) * 1000))
+
+    return bounded
+
+
+def _root_screen(page, options, remaining_ms, bounded=None):
+    if bounded is None:
+        bounded = _bounded_calls(page, remaining_ms, "root")
+    session = bounded("cdp.session", page.context._impl_obj.new_cdp_session, page._impl_obj)
+    def send(method, params=None, label=None):
+        return bounded(label or method, session.send, method, params or {})
+
+    url = options["url"]
+    def identity():
+        target = send("Target.getTargetInfo")["targetInfo"]
+        frame = send("Page.getFrameTree")["frameTree"]["frame"]
+        if (target["type"] != "page" or target["url"] != url or frame["url"] != url
+                or frame.get("parentId") or target["targetId"] != frame["id"]
+                or not frame["loaderId"]):
+            raise RuntimeError("root target mismatch")
+        return frame["id"], frame["loaderId"]
+
+    root = identity()
+    contexts = []
+    invalid = False
+    def created(event):
+        context = event["context"]
+        aux = context.get("auxData", {})
+        if aux.get("frameId") == root[0] and aux.get("isDefault") is True:
+            contexts.append(context)
+    def destroyed(event):
+        nonlocal invalid
+        if not event or any(c["id"] == event.get("executionContextId") for c in contexts):
+            invalid = True
+
+    session.on("Runtime.executionContextCreated", created)
+    session.on("Runtime.executionContextDestroyed", destroyed)
+    session.on("Runtime.executionContextsCleared", lambda *_: destroyed(None))
+    send("Runtime.enable")
+    def validate():
+        if invalid or len(contexts) != 1 or not contexts[0].get("uniqueId"):
+            raise RuntimeError("root execution context uncertain")
+
+    validate()
+    response = send("Runtime.evaluate", {
+        "expression": f"({_SCREEN})({json.dumps(options)})",
+        "uniqueContextId": contexts[0]["uniqueId"], "timeout": remaining_ms(),
+    })
+    if response.get("exceptionDetails") or response["result"]["type"] != "function":
+        raise RuntimeError("root screen unavailable")
+    handle = response["result"]["objectId"]
+
+    insert_ready = False
+    def check(phase, text=None):
+        nonlocal insert_ready
+        # No CDP round trips between the focused guard and the one-shot input.
+        allowed, insert_ready = insert_ready, False
+        if phase == "insert":
+            validate()
+            if not allowed:
+                raise RuntimeError("missing pre-insert guard")
+            return send("Input.insertText", {"text": text})
+        if identity() != root:
+            raise RuntimeError("root frame changed")
+        validate()
+        # objectId binds every invocation to the original default context.
+        result = send("Runtime.callFunctionOn", {
+            "objectId": handle, "functionDeclaration": "function(p){return this(p)}",
+            "arguments": [{"value": phase}], "returnByValue": True,
+        }, label="root." + phase)
+        validate()
+        if result.get("exceptionDetails") or "value" not in result["result"]:
+            raise RuntimeError("root guard failed")
+        value = result["result"]["value"]
+        insert_ready = phase == "pre_insert" and value == "ok"
+        return value
+    return check
+
+
+
+def _visible(page, selectors, call=None, label="stop"):
     for selector in selectors:
         locator = page.locator(selector)
-        matches = [locator.nth(i) for i in range(locator.count()) if locator.nth(i).is_visible()]
+        count = call(label + ".count", locator, "count") if call else locator.count()
+        matches = []
+        for i in range(count):
+            item = locator.nth(i)
+            visible = call(label + ".visible", item, "is_visible") if call else item.is_visible()
+            if visible:
+                matches.append(item)
         if len(matches) == 1:
             return matches[0]
         if len(matches) > 1:
@@ -127,17 +287,51 @@ def _notify(target_url, message, provider, remaining_ms, deadline, log_stage):
         if len(pages) != 1:
             raise RuntimeError(f"target chat count: {len(pages)}")
         page = pages[0]
+        def verify_target():
+            matches = [p for c in browser.contexts for p in c.pages if p.url == target_url]
+            if matches != [page] or page.url != target_url:
+                raise RuntimeError("registered target changed")
+
+        if provider == "chatgpt":
+            verify_target()
         page.set_default_timeout(ACTION_TIMEOUT_MS)
         remaining_ms()  # Bring-to-front has no timeout argument; check the deadline first.
         page.bring_to_front()
         log_stage("target")
 
         if provider == "chatgpt":
-            ready_deadline = min(deadline, time.monotonic() + READY_TIMEOUT_SECONDS)
-            while _visible(page, STOP_BUTTON_SELECTORS) is not None:
-                if time.monotonic() >= ready_deadline:
-                    raise RuntimeError("ChatGPT ready timeout")
-                page.wait_for_timeout(min(500, remaining_ms()))
+            limit = deadline
+            identity = next(f"ctx={i} page={c.pages.index(page)}"
+                            for i, c in enumerate(browser.contexts) if page in c.pages)
+
+            def budget():
+                ms = int(min(remaining_ms(), (limit - time.monotonic()) * 1000))
+                if ms <= 0:
+                    raise TimeoutError("ChatGPT callback phase deadline exceeded")
+                return ms
+
+            bounded = _bounded_calls(page, budget, identity)
+            selector = COMPOSER_SELECTORS[0]
+            options = dict(url=target_url, selector=selector, stop=STOP_BUTTON_SELECTORS[0],
+                           buttons=SEND_BUTTON_SELECTORS)
+            screen = _root_screen(page, options, budget, bounded)
+
+            def guard(phase):
+                verify_target()
+                return screen(phase)
+
+            def busy():
+                result = guard("busy")
+                if type(result) is not bool:
+                    raise RuntimeError("unknown readiness")
+                return result
+
+            limit = min(deadline, time.monotonic() + READY_TIMEOUT_SECONDS)
+            while busy():
+                bounded("ready.wait", page._impl_obj.wait_for_timeout, min(500, budget()))
+            verify_target()
+            budget()
+            limit = deadline
         log_stage("ready")
 
         if provider == "claude":
@@ -146,23 +340,16 @@ def _notify(target_url, message, provider, remaining_ms, deadline, log_stage):
                 raise RuntimeError("composer not found")
         else:
             wait_started = time.monotonic()
-            composer_deadline = min(deadline, wait_started + 5)
+            limit = min(deadline, wait_started + 5)
             while True:
-                selector = COMPOSER_SELECTORS[0]
-                candidates = page.locator(selector)
-                count = candidates.count()
-                visible = [candidates.nth(i) for i in range(count) if candidates.nth(i).is_visible()]
-                if len(visible) > 1:
-                    raise RuntimeError(f"multiple visible elements: {selector}")
-                editable = [item for item in visible if item.is_editable()]
-                if editable:
-                    composer = editable[0]
+                discovered = guard("discover")
+                if discovered is True:
                     break
-                if time.monotonic() >= composer_deadline:
-                    state = page.evaluate("document.readyState")
-                    raise RuntimeError(f"composer not found candidates={count} visible={len(visible)} editable={len(editable)} readyState={state} elapsed_ms={int((time.monotonic() - wait_started) * 1000)}")
-                page.wait_for_timeout(min(250, remaining_ms(), max(1, int((composer_deadline - time.monotonic()) * 1000))))
-            if _visible(page, STOP_BUTTON_SELECTORS) is not None:
+                if discovered is not False:
+                    raise RuntimeError("composer not found in root context")
+                bounded("composer.wait", page._impl_obj.wait_for_timeout, min(250, budget()))
+            limit = deadline
+            if busy():
                 raise RuntimeError("ChatGPT no longer ready")
         log_stage("composer")
         def check_empty(focused):
@@ -172,9 +359,7 @@ def _notify(target_url, message, provider, remaining_ms, deadline, log_stage):
                 phase = "pre_insert" if focused else "initial"
                 reason = "evaluation_error"
                 try:
-                    result = composer.evaluate(
-                        _CHATGPT_EMPTY, {"selector": selector, "focused": focused}, timeout=remaining_ms()
-                    )
+                    result = guard(phase)
                     reason = result if isinstance(result, str) and result in _GUARD_CODES else "invalid_result"
                 finally:
                     logger.info("CALLBACK GUARD job_id=%s phase=%s result=%s reason=%s",
@@ -186,17 +371,30 @@ def _notify(target_url, message, provider, remaining_ms, deadline, log_stage):
         check_empty(False)
         focus_result = "fail"
         try:
-            composer.focus(timeout=remaining_ms())
+            if provider == "chatgpt":
+                if guard("focus") is not True:
+                    raise RuntimeError("composer focus failed")
+            else:
+                composer.focus(timeout=remaining_ms())
             focus_result = "pass"
         finally:
             if provider == "chatgpt":
                 logger.info("CALLBACK FOCUS job_id=%s result=%s", CALLBACK_JOB_ID.get(), focus_result)
         if provider == "chatgpt":
             check_empty(True)
-        page.keyboard.insert_text(message)
+            verify_target()
+            screen("insert", message)
+        else:
+            page.keyboard.insert_text(message)
         log_stage("inserted")
-        send_button = _visible(page, ("button[data-testid='chat-input-send']",)) if provider == "claude" else _visible(page, SEND_BUTTON_SELECTORS)
-        if send_button is None or not send_button.is_enabled():
-            raise RuntimeError("send button unavailable")
-        send_button.click(timeout=remaining_ms())
+        if provider == "claude":
+            send_button = _visible(page, ("button[data-testid='chat-input-send']",))
+            if send_button is None or not send_button.is_enabled():
+                raise RuntimeError("send button unavailable")
+            send_button.click(timeout=remaining_ms())
+        else:
+            if guard("send") is not True:
+                raise RuntimeError("send button unavailable")
+            if guard("click") is not True:
+                raise RuntimeError("send target changed")
         log_stage("clicked")
