@@ -72,6 +72,7 @@ class ComposerDOMTests(unittest.TestCase):
             self.assertEqual(check("initial"), "ok")
             self.assertIs(check("focus"), True)
             self.assertEqual(check("pre_insert"), "ok")
+            self.assertEqual(check("send"), "absent")
             page.evaluate("""() => {
                 const button = document.createElement('button');
                 button.type = 'submit';
@@ -82,11 +83,23 @@ class ComposerDOMTests(unittest.TestCase):
             self.assertIs(check("send"), True)
             page.evaluate("document.querySelector('button').disabled = true")
             self.assertIs(check("click"), False)
+            self.assertEqual(check("send"), "disabled")
             page.evaluate("document.querySelector('button').disabled = false")
             self.assertIs(check("send"), True)
             page.evaluate("document.querySelector('button').style.pointerEvents = 'none'")
             self.assertIs(check("click"), False)
+            self.assertEqual(check("send"), "hit_test")
             page.evaluate("document.querySelector('button').style.pointerEvents = ''")
+            button = page.locator("button").first
+            for style, reason in (("visibility:hidden", "visibility"), ("display:none", "geometry")):
+                button.evaluate("(b, style) => b.style.cssText = style", style)
+                self.assertEqual(check("send"), reason)
+            button.evaluate("b => b.after(b.cloneNode())")
+            self.assertEqual(check("send"), "ambiguous")
+            page.locator("button").last.evaluate("b => b.remove()")
+            button.evaluate("b => b.setAttribute('form', 'missing')")
+            self.assertEqual(check("send"), "wrong_form")
+            button.evaluate("b => { b.removeAttribute('form'); b.style.cssText = ''; }")
             tray = page.locator('[data-composer-attachments]')
             tray.evaluate("el => el.append(document.createElement('div'))")
             self.assertEqual(editor.evaluate(_CHATGPT_EMPTY, args), "tray_children")
@@ -194,6 +207,8 @@ class SelectorTests(unittest.TestCase):
                         if case != "focus":
                             outcome = "fail reason=files" if case == "changed" else "pass reason=ok"
                             expected.append("CALLBACK GUARD job_id=job-42 phase=pre_insert result=" + outcome)
+                if case == "delayed":
+                    self.assertRegex(logs.pop(), r"^CALLBACK SEND job_id=job-42 reason=ready elapsed_ms=\d+$")
                 self.assertEqual(logs, expected)
 
     def test_chatgpt_selector_is_specific(self):
@@ -219,6 +234,7 @@ class RootContextTests(unittest.TestCase):
     def test_root_operations(self):
         stalls = ("Runtime.evaluate", "busy", "discover", "initial", "focus", "pre_insert", "insert", "click")
         for case in ("success", "mismatch", "draft", "attachment", "lost", "duplicate", "send", "click_error",
+                     "delayed", "timeout", "ambiguous", "wrong_form", "changed",
                      *("stall_" + phase for phase in stalls)):
             with self.subTest(case=case):
                 page = MagicMock()
@@ -264,6 +280,15 @@ class RootContextTests(unittest.TestCase):
                         listeners["Runtime.executionContextDestroyed"]({"executionContextId": 2})
                     if case == "click_error" and phase == "click":
                         raise RuntimeError("ambiguous click")
+                    if phase == "send":
+                        if case == "delayed":
+                            return dict(result=dict(value=("absent", "disabled", "geometry", "visibility",
+                                                           "hit_test", True)[phases.count("send") - 1]))
+                        if case == "changed":
+                            frame["loaderId"] = "new"
+                            return dict(result=dict(value="disabled"))
+                        if case in ("ambiguous", "wrong_form", "timeout"):
+                            return dict(result=dict(value="disabled" if case == "timeout" else case))
                     return dict(result=dict(value={
                         "busy": False, "discover": True,
                         "initial": "paragraph" if case == "draft" else "ok",
@@ -280,6 +305,13 @@ class RootContextTests(unittest.TestCase):
                     if case in ("success", "mismatch"):
                         run()
                         self.assertEqual(phases, ["busy", "discover", "busy", "initial", "focus", "pre_insert", "insert", "send", "click"])
+                    elif case == "delayed":
+                        run()
+                        self.assertEqual(phases[-8:], ["insert"] + ["send"] * 6 + ["click"])
+                    elif case == "timeout":
+                        with self.assertRaises(TimeoutError):
+                            run()
+                        self.assertTrue(2 <= phases.count("send") <= 20)
                     elif case.startswith("stall_"):
                         with self.assertRaises(TimeoutError):
                             run()
@@ -291,5 +323,9 @@ class RootContextTests(unittest.TestCase):
                 self.assertNotIn("message", str(info.call_args_list))
                 page.locator.assert_not_called()
                 page.evaluate.assert_not_called()
-                self.assertEqual(phases.count("insert"), int(case in ("success", "mismatch", "send", "click_error", "stall_insert", "stall_click")))
-                self.assertEqual(phases.count("click"), int(case in ("success", "mismatch", "click_error", "stall_click")))
+                if case in ("send", "ambiguous", "wrong_form", "changed"):
+                    self.assertEqual(phases.count("send"), 1)
+                clicked = ("success", "mismatch", "delayed", "click_error", "stall_click")
+                inserted = clicked + ("send", "stall_insert", "timeout", "ambiguous", "wrong_form", "changed")
+                self.assertEqual(phases.count("insert"), int(case in inserted))
+                self.assertEqual(phases.count("click"), int(case in clicked))

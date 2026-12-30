@@ -124,13 +124,20 @@ _SCREEN = """({url, selector, stop, buttons}) => {
         }
         if (phase === 'pre_insert' && !doc.hasFocus()) return 'active_element';
         if (phase === 'send' || phase === 'click') {
-            const candidates = [...new Set(buttons.flatMap(visible))];
+            const unavailable = reason => phase === 'send' ? reason : false;
+            const candidates = [...new Set(buttons.flatMap(css => [...doc.querySelectorAll(css)]))];
+            if (!candidates.length) return unavailable('absent');
+            if (candidates.length !== 1) return unavailable('ambiguous');
             const button = candidates[0];
-            if (candidates.length !== 1 || button.form !== form || button.matches(':disabled') ||
-                button.closest('[aria-disabled="true"],[inert]')) return false;
+            if (button.form !== form) return unavailable('wrong_form');
+            if (button.matches(':disabled') || button.closest('[aria-disabled="true"],[inert]'))
+                return unavailable('disabled');
+            if (getComputedStyle(button).visibility !== 'visible') return unavailable('visibility');
             const {x, y, width, height} = button.getBoundingClientRect();
-            if (!width || !height || !button.contains(doc.elementFromPoint(
-                    x + width / 2, y + height / 2))) return false;
+            if (!width || !height || ![...button.getClientRects()].some(r => r.width && r.height))
+                return unavailable('geometry');
+            if (!button.contains(doc.elementFromPoint(x + width / 2, y + height / 2)))
+                return unavailable('hit_test');
             const rect = [x, y, width, height];
             if (phase === 'send') {
                 sendButton = button;
@@ -393,8 +400,26 @@ def _notify(target_url, message, provider, remaining_ms, deadline, log_stage):
                 raise RuntimeError("send button unavailable")
             send_button.click(timeout=remaining_ms())
         else:
-            if guard("send") is not True:
-                raise RuntimeError("send button unavailable")
+            started = time.monotonic()
+            limit = min(deadline, started + 1)
+            transient = ("absent", "disabled", "geometry", "visibility", "hit_test")
+            reason = "guard_error"
+            try:
+                while True:
+                    reason = "guard_error"
+                    result = guard("send")
+                    if result is True:
+                        reason = "ready"
+                        break
+                    reason = result if result in transient + ("ambiguous", "wrong_form") else "invalid_result"
+                    if reason not in transient:
+                        raise RuntimeError("send button unavailable")
+                    logger.info("CALLBACK SEND job_id=%s retry=%s", CALLBACK_JOB_ID.get(), reason)
+                    bounded("send.wait", asyncio.sleep, 0.05)
+            finally:
+                logger.info("CALLBACK SEND job_id=%s reason=%s elapsed_ms=%d",
+                            CALLBACK_JOB_ID.get(), reason, int((time.monotonic() - started) * 1000))
+            limit = deadline
             if guard("click") is not True:
                 raise RuntimeError("send target changed")
         log_stage("clicked")
