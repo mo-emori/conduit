@@ -11,6 +11,7 @@ import logging
 logger = logging.getLogger("conduit")
 CALLBACK_TIMEOUT_SECONDS = 30
 ACTION_TIMEOUT_MS = 3000
+CHATGPT_INSERT_TIMEOUT_MS = 10000
 
 from playwright.sync_api import sync_playwright
 
@@ -154,17 +155,25 @@ _SCREEN = """({url, selector, stop, buttons}) => {
 }"""
 
 
+def _chatgpt_budget(name, deadline, limit):
+    cap = CHATGPT_INSERT_TIMEOUT_MS if name == "Input.insertText" else ACTION_TIMEOUT_MS
+    ms = min(cap, int((min(deadline, limit) - time.monotonic()) * 1000))
+    if ms <= 0:
+        raise TimeoutError("ChatGPT callback phase deadline exceeded")
+    return ms
+
+
 def _bounded_calls(page, budget, identity):
     def bounded(name, operation, *args):
         start = time.monotonic()
         fmt = "CALLBACK OP job_id=%s %s op=%s event=%s elapsed_ms=%d"
         fields = (CALLBACK_JOB_ID.get(), identity, name)
-        logger.info(fmt, *fields, "begin", 0)
         event = "error"
         try:
-            seconds = budget() / 1000
-            result = page._sync(asyncio.wait_for(operation(*args), seconds))
-            budget()
+            timeout_ms = budget(name)
+            logger.info(fmt + " timeout_ms=%d", *fields, "begin", 0, timeout_ms)
+            result = page._sync(asyncio.wait_for(operation(*args), timeout_ms / 1000))
+            budget(name)
             event = "end"
             return result
         finally:
@@ -175,7 +184,7 @@ def _bounded_calls(page, budget, identity):
 
 def _root_screen(page, options, remaining_ms, bounded=None):
     if bounded is None:
-        bounded = _bounded_calls(page, remaining_ms, "root")
+        bounded = _bounded_calls(page, lambda _: remaining_ms(), "root")
     session = bounded("cdp.session", page.context._impl_obj.new_cdp_session, page._impl_obj)
     def send(method, params=None, label=None):
         return bounded(label or method, session.send, method, params or {})
@@ -311,11 +320,8 @@ def _notify(target_url, message, provider, remaining_ms, deadline, log_stage):
             identity = next(f"ctx={i} page={c.pages.index(page)}"
                             for i, c in enumerate(browser.contexts) if page in c.pages)
 
-            def budget():
-                ms = int(min(remaining_ms(), (limit - time.monotonic()) * 1000))
-                if ms <= 0:
-                    raise TimeoutError("ChatGPT callback phase deadline exceeded")
-                return ms
+            def budget(name=None):
+                return _chatgpt_budget(name, deadline, limit)
 
             bounded = _bounded_calls(page, budget, identity)
             selector = COMPOSER_SELECTORS[0]

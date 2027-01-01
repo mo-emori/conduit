@@ -1,5 +1,6 @@
 """Focused browser selector safety tests."""
 import asyncio
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
@@ -231,6 +232,19 @@ class SelectorTests(unittest.TestCase):
 
 
 class RootContextTests(unittest.TestCase):
+    @patch("callback.time")
+    def test_operation_budgets(self, clock):
+        from callback import _chatgpt_budget
+        clock.monotonic.return_value = 20
+        insert = "Input.insertText"
+        self.assertEqual(_chatgpt_budget(insert, 50, 50), 10000)
+        self.assertEqual(_chatgpt_budget(insert, 24.5, 50), 4500)
+        self.assertEqual(_chatgpt_budget(insert, 50, 21), 1000)
+        with self.assertRaises(TimeoutError):
+            _chatgpt_budget(insert, 20, 50)
+        for op in ("Runtime.evaluate", "root.pre_insert", "root.click", "cdp.session"):
+            self.assertEqual(_chatgpt_budget(op, 50, 50), 3000)
+
     def test_root_operations(self):
         stalls = ("Runtime.evaluate", "busy", "discover", "initial", "focus", "pre_insert", "insert", "click")
         for case in ("success", "mismatch", "draft", "attachment", "lost", "duplicate", "send", "click_error",
@@ -301,9 +315,12 @@ class RootContextTests(unittest.TestCase):
                 with patch("callback.sync_playwright") as pw, patch("callback.logger.info") as info:
                     pw.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value = browser
                     def run():
-                        _notify(url, "message", "chatgpt", lambda: 100 if case.startswith("stall_") else 1000, float("inf"), lambda _: None)
+                        deadline = time.monotonic() + (0.5 if case.startswith("stall_") else 30)
+                        _notify(url, "message", "chatgpt", lambda: 3000, deadline, lambda _: None)
                     if case in ("success", "mismatch"):
                         run()
+                        self.assertTrue(any(c.args[3:] == ("Input.insertText", "begin", 0, 10000)
+                                            for c in info.call_args_list))
                         self.assertEqual(phases, ["busy", "discover", "busy", "initial", "focus", "pre_insert", "insert", "send", "click"])
                     elif case == "delayed":
                         run()
@@ -316,6 +333,8 @@ class RootContextTests(unittest.TestCase):
                         with self.assertRaises(TimeoutError):
                             run()
                         self.assertIn("error", str(info.call_args_list))
+                        if case == "stall_insert":
+                            self.assertEqual(phases[-1], "insert")
                     else:
                         with self.assertRaises(RuntimeError):
                             run()

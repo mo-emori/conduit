@@ -22,6 +22,13 @@ class ConduitTests(unittest.TestCase):
         senders_patcher.start()
         self.addCleanup(senders_patcher.stop)
 
+    def test_blank_callback_error(self):
+        for exc in (TimeoutError(), TimeoutError(" \r\n")):
+            self.notify.side_effect = exc
+            with self.assertLogs(conduit.logger, level="ERROR") as logs:
+                conduit.callback_result("https://example.test", "private", "job-42", "test")
+            self.assertEqual(logs.records[0].getMessage(), "CALLBACK ERROR job_id=job-42 error=TimeoutError")
+
     def test_callback_job_context_on_error(self):
         previous = conduit.CALLBACK_JOB_ID.get()
         seen = []

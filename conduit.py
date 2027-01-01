@@ -220,7 +220,9 @@ def callback_result(
         else:
             notify_chatgpt(target_url, message, browser_provider)
     except Exception as exc:
-        concise_error = str(exc).replace("\r", " ").replace("\n", " ")
+        concise_error = str(exc).replace("\r", " ").replace("\n", " ").strip()
+        if not concise_error:
+            concise_error = re.sub(r"[^A-Za-z0-9_]", "_", type(exc).__name__)[:80] or "Exception"
         logger.error(
             "CALLBACK ERROR job_id=%s error=%s", job_id, concise_error
         )
